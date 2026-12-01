@@ -4,6 +4,8 @@ The AI billing exporter collects your **Anthropic (Claude)** and **OpenAI** cost
 **FOCUS 1.5** (the FinOps standard bill format) and writes it to a new private S3 bucket **in your AWS account**.
 It runs as one AWS Lambda; your admin keys stay in your account's Secrets Manager.
 
+On **Azure**, the same exporter runs as an Azure Function: see [Install on Azure](#install-on-azure) below.
+
 ## What you need
 
 | For | You need |
@@ -160,6 +162,41 @@ cost is never lost or counted twice.
 | Move to a new release | `./setup-ai-exporter.sh upgrade ai-exporter-1.1.0` (settings and keys stay) |
 | Remove | `./setup-ai-exporter.sh uninstall` (add `--delete-data` to also delete the bucket and all its billing files; it refuses a bucket with versioning turned on, since old versions would remain) |
 
+## Install on Azure
+
+The same exporter, the same files and the same commands, with `setup-ai-exporter-azure.sh`. Everything it creates is
+one **deployment stack** in one resource group:
+
+| Created | What for |
+|---|---|
+| A storage account (Data Lake Gen2) and container `ai-focus` | The FOCUS files, at `abfss://ai-focus@<account>.dfs.core.windows.net/ai-billing/`; run logs are deleted after 90 days |
+| Key Vault | The admin keys (`anthropic-admin-key`, `openai-admin-key`), stored by the script, never by the template |
+| A function app on Flex Consumption (Python 3.12) | The daily run (timer, 06:00 UTC) and runs on request (queue `ai-exporter-runs`); a run has no time limit to worry about |
+| A managed identity | The function signs in with it everywhere: no keys or connection strings are stored. Shared-key access is off on both storage accounts |
+| Application Insights and an alert | A failed run raises the alert (and e-mails `--alarm-email` if given) |
+
+**You need:** the Azure CLI **2.64 or newer**, signed in (`az login`) with **Owner** (or Contributor and User Access
+Administrator) on the resource group, because the template gives the function, you and CloudPi their roles.
+
+```bash
+./setup-ai-exporter-azure.sh install --release ai-exporter-1.0.0 --org-id 44 --location eastus     --cloudpi-principal-id <object id of CloudPi's service principal>
+```
+
+| Option | Meaning |
+|---|---|
+| `--location` | Azure region (needed when the resource group does not exist yet) |
+| `--resource-group` | Resource group to install into (default: the stack name); created if missing, never deleted |
+| `--subscription` | Subscription id (default: the Azure CLI's current one) |
+| `--cloudpi-principal-id` | CloudPi reads the files with this service principal: it gets **Storage Blob Data Reader** on the FOCUS storage account only |
+| `--schedule` | Daily run as NCRONTAB with seconds, UTC (default `"0 0 6 * * *"`) |
+| `--output-account`, `--output-container`, `--output-prefix` | Where the FOCUS files go |
+
+`--providers`, `--backfill-months`, `--requester-mode`, `--alarm-email`, `--stack`, `--expect-sha256`,
+`--expect-template-sha256` and `--dry-run` work as on AWS. Day to day: `status`, `run-now`, `set-key <provider>`,
+`upgrade <tag>` and `uninstall [--delete-data]`, all with `--stack` when it is not the default. `uninstall` keeps the
+storage account with the FOCUS files unless `--delete-data`, purges the Key Vault, and leaves the resource group.
+Gateway sources (cost per team and user) are not available on Azure yet.
+
 ## Troubleshooting
 
 | You see | Do this |
@@ -170,3 +207,5 @@ cost is never lost or counted twice.
 | `rows add up to ..., the cost endpoint says ...` | The provider's figures did not reconcile; nothing was written. It is retried tomorrow; if it repeats, contact CloudPi support with the run log |
 | `unmatched_rows` above 0 in a run log | Some cost could not be tied to a user or key; it is still in the file (as a project or workspace row) |
 | `the Lambda zip is damaged` during install | The download was corrupted: run the install again |
+| `the Azure CLI is version ...; 2.64.0 or newer is needed` | Update the Azure CLI: `az upgrade` |
+| `waiting for the Key Vault permission to take effect` (Azure) | Normal on a new install: the new role reaches Key Vault within a few minutes |
