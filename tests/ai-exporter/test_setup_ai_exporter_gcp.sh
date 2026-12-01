@@ -1,0 +1,341 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Tests for setup-ai-exporter-gcp.sh. They run the real script against a fake `gcloud` and `curl` (tests/ai-exporter/
+# fakebin), so nothing real is downloaded or changed. Run:  bash tests/ai-exporter/test_setup_ai_exporter_gcp.sh
+# =============================================================================
+set -u
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT="$HERE/../../setup-ai-exporter-gcp.sh"
+ANT_KEY="sk-ant-admin01-test-only-not-a-real-key"
+OAI_KEY="sk-admin-test-only-not-a-real-key"
+BUCKET="cloudpi-ai-exporter-focus-acme-billing"
+JOB_SA="cloudpi-ai-exporter-job@acme-billing.iam.gserviceaccount.com"
+SCHED_SA="cloudpi-ai-exporter-sched@acme-billing.iam.gserviceaccount.com"
+PASS=0 FAIL=0 FAILED=()
+
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+make_release() {  # make_release <tag> <version> [gcp: yes|no|no-dockerfile]
+  local dir="$FAKE_RELEASE_DIR/$1" pkg="ai-exporter-gcp-$2.tar.gz" src
+  mkdir -p "$dir"
+  src="$(mktemp -d)"
+  [ "${3:-yes}" = "no-dockerfile" ] || printf 'FROM python:3.12-slim\n# version %s\n' "$2" > "$src/Dockerfile"
+  printf 'wheel of %s' "$2" > "$src/cloudpi_deploy_ai-$2-py3-none-any.whl"
+  printf 'httpx==0.28.1\n' > "$src/constraints.txt"
+  tar -czf "$dir/$pkg" -C "$src" .
+  rm -rf "$src"
+  if [ "${3:-yes}" = "no" ]; then
+    printf '{"tag": "%s", "version": "%s"}\n' "$1" "$2" > "$dir/ai-exporter-manifest.json"
+  else
+    printf '{"tag": "%s", "version": "%s", "gcp_source_file": "%s", "gcp_source_sha256": "%s"}\n' \
+      "$1" "$2" "$pkg" "$(sha "$dir/$pkg")" > "$dir/ai-exporter-manifest.json"
+  fi
+}
+
+setup_env() {
+  T="$(mktemp -d)"
+  export FAKE_GCLOUD_LOG="$T/gcloud.log" FAKE_GCLOUD_DIR="$T/gcloud" FAKE_RELEASE_DIR="$T/releases"
+  export FAKE_AWS_LOG="$T/curl.log"   # the shared fake curl logs its calls there
+  export AI_EXPORTER_RELEASE_BASE="https://example.invalid/releases/download" AI_EXPORTER_DIR="$T/work"
+  export AI_EXPORTER_MONITORING_API="https://monitoring.example.invalid/v3"
+  export AI_EXPORTER_STATE_DIR="$T" PATH="$HERE/fakebin:$PATH"
+  export ANTHROPIC_ADMIN_KEY="$ANT_KEY" OPENAI_ADMIN_KEY="$OAI_KEY"
+  export TMPDIR="$T/tmp"  # so the temp-key check below looks where the script really writes
+  mkdir -p "$FAKE_GCLOUD_DIR" "$TMPDIR" && : > "$FAKE_GCLOUD_LOG"
+  make_release ai-exporter-1.0.0 1.0.0
+  STATE="$T/.cloudpi-ai-exporter-gcp.cloudpi-ai-exporter.state"
+  PARAMS="$T/.cloudpi-ai-exporter-gcp.cloudpi-ai-exporter.params.state"
+  D="$FAKE_GCLOUD_DIR"
+}
+
+run() { OUT="$("$SCRIPT" "$@" < /dev/null 2>&1)"; CODE=$?; }
+install_ok() { run install --release ai-exporter-1.0.0 --org-id 44 --region us-central1 "$@"; }
+log_has() { grep -qF -- "$1" "$FAKE_GCLOUD_LOG"; }
+env_has() { [ -f "$D/deployed-env.yaml" ] && grep -qF -- "$1" "$D/deployed-env.yaml"; }
+expect() {  # expect <what> [!] <command...>: a leading ! means the command must fail
+  local what="$1" negate=false ok=false; shift
+  if [ "${1:-}" = "!" ]; then negate=true; shift; fi
+  if "$@"; then ok=true; fi
+  if [ "$ok" != "$negate" ]; then return 0; fi
+  echo "    expected: $what"; exit 1  # ends this test (each runs in its own subshell), even mid-chain
+}
+every_call_names_the_project() {  # gcloud calls other than the account / project lookups carry --project
+  ! grep -v '^gcloud auth \|^gcloud config ' "$FAKE_GCLOUD_LOG" | grep -vqF -- "--project acme-billing"
+}
+
+# ---- usage and checks before anything happens ----
+
+t_help() { run --help; expect "exit 0" [ "$CODE" -eq 0 ] && expect "usage" grep -q "install" <<< "$OUT"; }
+
+t_unknown_command() { run explode; expect "exit 2" [ "$CODE" -eq 2 ]; }
+
+t_install_needs_release_org_and_region() {
+  run install --org-id 44 --region us-central1; expect "names --release" grep -q -- "--release" <<< "$OUT" &&
+  run install --release ai-exporter-1.0.0 --region us-central1; expect "names --org-id" grep -q -- "--org-id" <<< "$OUT" &&
+  run install --release ai-exporter-1.0.0 --org-id 44; expect "names --region" grep -q -- "--region" <<< "$OUT" &&
+  expect "gcloud never called" [ ! -s "$FAKE_GCLOUD_LOG" ]
+}
+
+t_bad_values_refused_before_any_gcloud_call() {
+  install_ok --schedule "cron(0 6 * * ? *)"; expect "aws-style schedule refused" [ "$CODE" -eq 2 ] &&
+  install_ok --schedule "0 0 6 * * *"; expect "azure-style schedule refused" [ "$CODE" -eq 2 ] &&
+  install_ok --cloudpi-service-account "not-an-email"; expect "bad service account refused" [ "$CODE" -eq 2 ] &&
+  run install --release ai-exporter-1.0.0 --org-id 44 --region us-central1 --stack "Has_Capitals"
+  expect "bad stack refused" [ "$CODE" -eq 2 ] &&
+  run install --release ai-exporter-1.0.0 --org-id 44 --region us-central1 --stack "a-stack-name-far-too-long-for-gcp"
+  expect "long stack refused (service account ids are at most 30)" [ "$CODE" -eq 2 ] &&
+  expect "gcloud never called" [ ! -s "$FAKE_GCLOUD_LOG" ]
+}
+
+t_gateway_commands_say_not_on_gcp_yet() {
+  run add-gateway-source --name litellm
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says not yet" grep -q "not available on GCP yet" <<< "$OUT"
+}
+
+t_signed_out_gcloud_refused() {
+  touch "$D/signed-out"; install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says gcloud auth login" grep -q "gcloud auth login" <<< "$OUT"
+}
+
+t_no_project_is_a_clear_error() {
+  touch "$D/no-project"; install_ok
+  expect "refused" [ "$CODE" -eq 2 ] && expect "names --project" grep -q -- "--project <id>" <<< "$OUT"
+}
+
+t_a_project_without_access_is_refused() {
+  touch "$D/no-access"; install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says so" grep -q "is not available to installer@acme.example" <<< "$OUT"
+}
+
+# ---- the release ----
+
+t_damaged_package_refused() {
+  printf 'tampered' > "$FAKE_RELEASE_DIR/ai-exporter-1.0.0/ai-exporter-gcp-1.0.0.tar.gz"
+  install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says damaged" grep -q "GCP package is damaged" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "run jobs deploy" && expect "no API enabled" ! log_has "services enable"
+}
+
+t_release_without_gcp_edition_refused() {
+  make_release ai-exporter-0.2.0 0.2.0 no
+  run install --release ai-exporter-0.2.0 --org-id 44 --region us-central1
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says no GCP edition" grep -q "has no GCP edition" <<< "$OUT"
+}
+
+t_a_package_without_a_dockerfile_is_refused() {
+  make_release ai-exporter-0.9.0 0.9.0 no-dockerfile
+  run install --release ai-exporter-0.9.0 --org-id 44 --region us-central1
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says no Dockerfile" grep -q "has no Dockerfile" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "run jobs deploy"
+}
+
+t_pinned_sha_mismatch_refused() {
+  install_ok --expect-sha256 "$(printf '%064d' 0)"
+  expect "refused" [ "$CODE" -ne 0 ] && expect "names the pin" grep -q -- "--expect-sha256" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "run jobs deploy"
+}
+
+# ---- install ----
+
+t_install_creates_everything_stores_keys_and_deploys_the_job() {
+  install_ok --backfill-months 3 --cloudpi-service-account cloudpi-reader@cloudpi-prod.iam.gserviceaccount.com
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "APIs enabled" log_has "services enable run.googleapis.com cloudbuild.googleapis.com" &&
+  expect "job service account" [ -f "$D/sa-$JOB_SA" ] && expect "scheduler service account" [ -f "$D/sa-$SCHED_SA" ] &&
+  expect "private bucket" log_has "storage buckets create gs://$BUCKET --location us-central1 --uniform-bucket-level-access --public-access-prevention" &&
+  expect "run logs expire" grep -q '"age": 90, "matchesPrefix": \["ai-billing/_runs/"\]' "$D/lifecycle.json" &&
+  expect "job writes the bucket" grep -qF "serviceAccount:$JOB_SA roles/storage.objectAdmin" "$D/bucket-iam" &&
+  expect "cloudpi only reads it" grep -qF "serviceAccount:cloudpi-reader@cloudpi-prod.iam.gserviceaccount.com roles/storage.objectViewer" "$D/bucket-iam" &&
+  expect "secrets readable by the job only" grep -qF "anthropic-admin-key serviceAccount:$JOB_SA roles/secretmanager.secretAccessor" "$D/secret-iam" &&
+  grep -qF "openai-admin-key serviceAccount:$JOB_SA roles/secretmanager.secretAccessor" "$D/secret-iam" &&
+  expect "anthropic key stored" [ "$(cat "$D/value-anthropic-admin-key")" = "$ANT_KEY" ] &&
+  expect "openai key stored" [ "$(cat "$D/value-openai-admin-key")" = "$OAI_KEY" ] &&
+  expect "deployed from the release source" grep -qx "Dockerfile" "$D/deployed-source" &&
+  expect "job settings" log_has "run jobs deploy cloudpi-ai-exporter --source" && log_has "--service-account $JOB_SA" &&
+  log_has "--max-retries 0 --task-timeout 4h" &&
+  expect "config for the job" env_has '"org_id": "44"' && env_has '"backfill_months": 3' &&
+  env_has '"secret_name": "anthropic-admin-key"' && env_has "OUTPUT_BUCKET: '$BUCKET'" && env_has "GCP_PROJECT: 'acme-billing'" &&
+  expect "keys stored before the job is deployed" [ "$(grep -n 'secrets versions add' "$FAKE_GCLOUD_LOG" | tail -1 | cut -d: -f1)" -lt "$(grep -n 'run jobs deploy' "$FAKE_GCLOUD_LOG" | cut -d: -f1)" ] &&
+  expect "scheduler may start the job" grep -qF "serviceAccount:$SCHED_SA roles/run.invoker" "$D/job-iam" &&
+  expect "daily schedule" grep -qF -- "--schedule 0 6 * * * --time-zone UTC --uri https://run.googleapis.com/v2/projects/acme-billing/locations/us-central1/jobs/cloudpi-ai-exporter:run" "$D/schedule" &&
+  expect "scheduler signs in as its account" grep -qF -- "--oauth-service-account-email $SCHED_SA" "$D/schedule" &&
+  expect "alert on failed executions" grep -q 'metric.labels.result = \\"failed\\"' "$D/monitoring-alertPolicies.json" &&
+  expect "every call names the project" every_call_names_the_project &&
+  expect "state written" grep -q "ALERT_POLICY=projects/acme-billing/alertPolicies/222" "$STATE" &&
+  expect "settings kept for upgrades" [ -f "$PARAMS" ]
+}
+
+t_the_alert_mails_only_when_an_address_is_given() {
+  install_ok --alarm-email ops@example.com
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "an e-mail channel" grep -q '"email_address": "ops@example.com"' "$D/monitoring-notificationChannels.json" &&
+  expect "the alert uses it" grep -q '"notificationChannels": \["projects/acme-billing/notificationChannels/111"\]' "$D/monitoring-alertPolicies.json" &&
+  expect "no warning" ! grep -q "nobody is told" <<< "$OUT"
+}
+
+t_no_alarm_email_is_a_clear_warning_and_an_alert_without_channel() {
+  install_ok
+  expect "warns" grep -q "no --alarm-email: a failed run raises the alert, but nobody is told" <<< "$OUT" &&
+  expect "no channel" [ ! -f "$D/monitoring-notificationChannels.json" ] &&
+  expect "an alert anyway" grep -q '"notificationChannels": \[\]' "$D/monitoring-alertPolicies.json"
+}
+
+t_the_access_token_never_appears_on_a_command_line() {
+  install_ok --alarm-email ops@example.com
+  expect "exit 0" [ "$CODE" -eq 0 ] &&
+  expect "token sent in a header file" grep -q "header-file=ai-exporter-auth" "$D/monitoring.log" &&
+  expect "the file held it" grep -q "Authorization: Bearer ya29.fake-token-not-real" "$D/last-auth-header" &&
+  expect "not on the curl command line" ! grep -qF "ya29.fake-token-not-real" "$FAKE_AWS_LOG" &&
+  expect "not in the output" ! grep -qF "ya29.fake-token-not-real" <<< "$OUT"
+}
+
+t_one_provider_only() {
+  unset ANTHROPIC_ADMIN_KEY
+  install_ok --providers openai --requester-mode hashed
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "anthropic off" env_has '"anthropic": {"enabled": false, "secret_name": ""}' && env_has '"requester_mode": "hashed"' &&
+  expect "no anthropic secret" [ ! -f "$D/secret-anthropic-admin-key" ] && [ -f "$D/value-openai-admin-key" ]
+}
+
+t_a_bucket_kept_from_an_earlier_install_is_reported_before_deploying() {
+  touch "$D/bucket-$BUCKET"
+  install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says why" grep -q "already exists (kept from an earlier install?)" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "run jobs deploy" && expect "no key stored" ! log_has "secrets versions add"
+}
+
+t_reinstalling_the_same_stack_updates_in_place() {
+  install_ok; : > "$FAKE_GCLOUD_LOG"
+  install_ok
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "bucket not created again" ! log_has "storage buckets create" &&
+  expect "schedule updated, not created" log_has "scheduler jobs update http" && ! log_has "scheduler jobs create" &&
+  expect "alert not created again" [ "$(grep -c 'POST alertPolicies' "$D/monitoring.log")" -eq 1 ]
+}
+
+t_a_failed_deploy_stops_with_where_to_look() {
+  touch "$D/deploy-fails"
+  install_ok
+  expect "fails" [ "$CODE" -ne 0 ] && expect "says where to look" grep -q "see Cloud Build and Cloud Run" <<< "$OUT" &&
+  expect "no schedule" [ ! -f "$D/schedule" ] && expect "no state" [ ! -f "$STATE" ]
+}
+
+t_no_billing_is_named_when_apis_cannot_be_enabled() {
+  touch "$D/no-billing"
+  install_ok
+  expect "fails" [ "$CODE" -ne 0 ] && expect "mentions billing" grep -q "is billing turned on for acme-billing" <<< "$OUT"
+}
+
+t_keys_never_appear_in_output_logs_or_state() {
+  install_ok
+  expect "exit 0" [ "$CODE" -eq 0 ] &&
+  expect "not in output" ! grep -qF "$ANT_KEY" <<< "$OUT" && expect "not in output" ! grep -qF "$OAI_KEY" <<< "$OUT" &&
+  expect "not on any gcloud command line" ! log_has "$ANT_KEY" && expect "not on any gcloud command line" ! log_has "$OAI_KEY" &&
+  expect "not in the state" ! grep -qF "sk-" "$STATE" && expect "not in the job settings" ! grep -qF "sk-" "$PARAMS" &&
+  expect "not in the deployed environment" ! grep -qF "sk-" "$D/deployed-env.yaml" &&
+  expect "temp key file removed" [ ! -e "$(cat "$D/last-key-path")" ] &&
+  expect "no work folder left" [ -z "$(ls -A "$TMPDIR")" ]
+}
+
+t_dry_run_changes_nothing() {
+  run install --release ai-exporter-1.0.0 --org-id 44 --region us-central1 --dry-run
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "says dry run" grep -q "dry run finished" <<< "$OUT" &&
+  expect "shows the settings" grep -q "(dry run)   env OUTPUT_BUCKET: '$BUCKET'" <<< "$OUT" &&
+  expect "nothing created" ! log_has "storage buckets create" && ! log_has "iam service-accounts create" &&
+  expect "no key stored" ! log_has "secrets versions add" && expect "no job" [ ! -f "$D/job" ] &&
+  expect "no alert" [ ! -f "$D/monitoring.log" ] && expect "no state" [ ! -f "$STATE" ] &&
+  expect "no key in the output" ! grep -qF "$OAI_KEY" <<< "$OUT"
+}
+
+# ---- day to day ----
+
+t_set_key_adds_a_new_version_of_only_that_secret() {
+  install_ok; rm -f "$D"/value-*; : > "$FAKE_GCLOUD_LOG"
+  OPENAI_ADMIN_KEY="sk-admin-rotated-test-only" run set-key openai
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "rotated" [ "$(cat "$D/value-openai-admin-key")" = "sk-admin-rotated-test-only" ] &&
+  expect "anthropic untouched" [ ! -f "$D/value-anthropic-admin-key" ] && expect "no redeploy" ! log_has "run jobs deploy"
+}
+
+t_run_now_executes_the_job_without_arguments() {
+  install_ok; : > "$FAKE_GCLOUD_LOG"
+  run run-now
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "executed" [ -f "$D/executed" ] &&
+  expect "today's plan, as the schedule starts it" log_has "run jobs execute cloudpi-ai-exporter --region us-central1 --async --project acme-billing"
+}
+
+t_status_shows_executions_and_every_log_of_the_last_run() {
+  install_ok
+  run status
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "executions" grep -q "cloudpi-ai-exporter-abc12" <<< "$OUT" &&
+  expect "the newest run" grep -q "last run: gs://$BUCKET/ai-billing/_runs/20261122T060012Z-3f9a1c2e" <<< "$OUT" &&
+  expect "failed log shown" grep -q '"status": "failed", "provider": "anthropic"' <<< "$OUT" &&
+  expect "ok log shown" grep -q '"status": "ok", "provider": "openai"' <<< "$OUT"
+}
+
+t_status_before_any_run() {
+  install_ok; touch "$D/no-runs"
+  run status
+  expect "exit 0" [ "$CODE" -eq 0 ] && expect "none yet" grep -q "last run: none yet" <<< "$OUT"
+}
+
+t_commands_without_an_install_say_so() {
+  run status
+  expect "fails" [ "$CODE" -ne 0 ] && expect "says install first" grep -q "install first" <<< "$OUT"
+}
+
+t_upgrade_redeploys_the_new_source_with_the_same_settings() {
+  install_ok --backfill-months 4
+  make_release ai-exporter-1.1.0 1.1.0
+  rm -f "$D/deployed-env.yaml" "$D"/value-*; : > "$FAKE_GCLOUD_LOG"
+  run upgrade ai-exporter-1.1.0
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "same settings" env_has '"backfill_months": 4' &&
+  expect "new source" grep -qx "cloudpi_deploy_ai-1.1.0-py3-none-any.whl" "$D/deployed-source" &&
+  expect "keys untouched" ! ls "$D"/value-* > /dev/null 2>&1 &&
+  expect "release recorded" grep -q "RELEASE=ai-exporter-1.1.0" "$STATE"
+}
+
+# ---- uninstall ----
+
+t_uninstall_needs_confirmation() {
+  install_ok
+  run uninstall
+  expect "refused without a terminal" [ "$CODE" -ne 0 ] && expect "asks for --yes" grep -q -- "--yes" <<< "$OUT" &&
+  expect "nothing deleted" ! log_has "run jobs delete"
+}
+
+t_uninstall_keeps_the_focus_files_readable() {
+  install_ok --alarm-email ops@example.com
+  run uninstall --yes
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "schedule gone" [ ! -f "$D/schedule" ] && expect "job gone" [ ! -f "$D/job" ] &&
+  expect "secrets gone" [ ! -f "$D/secret-openai-admin-key" ] && [ ! -f "$D/secret-anthropic-admin-key" ] &&
+  expect "alert and channel deleted" grep -q "DELETE alertPolicies/222" "$D/monitoring.log" && grep -q "DELETE notificationChannels/111" "$D/monitoring.log" &&
+  expect "service accounts gone" [ ! -f "$D/sa-$JOB_SA" ] && [ ! -f "$D/sa-$SCHED_SA" ] &&
+  expect "bucket kept" [ -f "$D/bucket-$BUCKET" ] && expect "says kept" grep -q "are kept, readable as before by CloudPi" <<< "$OUT" &&
+  expect "state removed" [ ! -f "$STATE" ] && [ ! -f "$PARAMS" ]
+}
+
+t_uninstall_with_delete_data_deletes_the_bucket() {
+  install_ok
+  run uninstall --yes --delete-data
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "bucket deleted" log_has "storage rm --recursive gs://$BUCKET" &&
+  expect "bucket gone" [ ! -f "$D/bucket-$BUCKET" ]
+}
+
+t_uninstall_dry_run_deletes_nothing() {
+  install_ok
+  run uninstall --yes --delete-data --dry-run
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "job still there" [ -f "$D/job" ] &&
+  expect "bucket still there" [ -f "$D/bucket-$BUCKET" ] && expect "state kept" [ -f "$STATE" ]
+}
+
+# ---- runner ----
+TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
+for t in $TESTS; do
+  if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi
+done
+echo
+echo "$PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ] || { printf '  %s\n' "${FAILED[@]}"; exit 1; }
