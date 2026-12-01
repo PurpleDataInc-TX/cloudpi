@@ -9,6 +9,12 @@ arg_after() { local want="$1"; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] 
 RUNS="gs://cloudpi-ai-exporter-focus-acme-billing/ai-billing/_runs"
 
 case "$args" in
+  *"add-iam-policy-binding"*)
+    if [ -f "$D/iam-denied" ]; then echo "ERROR: (gcloud) PERMISSION_DENIED: Permission 'iam.setIamPolicy' denied" >&2; exit 1; fi
+    if [ -f "$D/iam-not-yet" ] && [ "$(cat "$D/iam-not-yet")" -gt 0 ]; then   # IAM does not see a new account yet
+      echo $(( $(cat "$D/iam-not-yet") - 1 )) > "$D/iam-not-yet"
+      echo "ERROR: (gcloud) INVALID_ARGUMENT: Service account $(arg_after --member "$@") does not exist." >&2; exit 1
+    fi ;;&
   "auth list"*) [ -f "$D/signed-out" ] || echo "installer@acme.example" ;;
   "auth print-access-token"*) echo "ya29.fake-token-not-real" ;;
   "config get-value project"*) [ -f "$D/no-project" ] && echo "(unset)" || echo "acme-billing" ;;

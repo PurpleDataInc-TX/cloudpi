@@ -40,6 +40,7 @@ setup_env() {
   export AI_EXPORTER_MONITORING_API="https://monitoring.example.invalid/v3"
   export AI_EXPORTER_STATE_DIR="$T" PATH="$HERE/fakebin:$PATH"
   export ANTHROPIC_ADMIN_KEY="$ANT_KEY" OPENAI_ADMIN_KEY="$OAI_KEY"
+  export AI_EXPORTER_IAM_RETRIES=4 AI_EXPORTER_IAM_RETRY_SECONDS=0
   export TMPDIR="$T/tmp"  # so the temp-key check below looks where the script really writes
   mkdir -p "$FAKE_GCLOUD_DIR" "$TMPDIR" && : > "$FAKE_GCLOUD_LOG"
   make_release ai-exporter-1.0.0 1.0.0
@@ -216,7 +217,7 @@ t_reinstalling_the_same_stack_updates_in_place() {
 t_a_failed_deploy_stops_with_where_to_look() {
   touch "$D/deploy-fails"
   install_ok
-  expect "fails" [ "$CODE" -ne 0 ] && expect "says where to look" grep -q "see Cloud Build and Cloud Run" <<< "$OUT" &&
+  expect "fails" [ "$CODE" -ne 0 ] && expect "says where to look" grep -q "see Cloud Build's history" <<< "$OUT" &&
   expect "no schedule" [ ! -f "$D/schedule" ] && expect "no state" [ ! -f "$STATE" ]
 }
 
@@ -245,6 +246,43 @@ t_dry_run_changes_nothing() {
   expect "no key stored" ! log_has "secrets versions add" && expect "no job" [ ! -f "$D/job" ] &&
   expect "no alert" [ ! -f "$D/monitoring.log" ] && expect "no state" [ ! -f "$STATE" ] &&
   expect "no key in the output" ! grep -qF "$OAI_KEY" <<< "$OUT"
+}
+
+# ---- review of the GCP edition ----
+
+t_a_new_service_account_that_iam_does_not_see_yet_is_waited_for() {
+  echo 2 > "$D/iam-not-yet"
+  install_ok
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "waited" grep -q "waiting for the new service account to reach IAM" <<< "$OUT" &&
+  expect "granted in the end" grep -qF "serviceAccount:$JOB_SA roles/secretmanager.secretAccessor" "$D/secret-iam"
+}
+
+t_another_iam_error_stops_at_once_with_its_text() {
+  touch "$D/iam-denied"
+  install_ok
+  expect "fails" [ "$CODE" -ne 0 ] && expect "names what failed" grep -q "could not let the job" <<< "$OUT" &&
+  expect "shows gcloud's error" grep -q "PERMISSION_DENIED" <<< "$OUT" && expect "did not wait" ! grep -q "waiting for the new" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "run jobs deploy"
+}
+
+t_monitoring_calls_name_the_project_as_quota_project() {
+  install_ok
+  expect "exit 0" [ "$CODE" -eq 0 ] && expect "quota project" [ "$(cat "$D/quota-project")" = "acme-billing" ]
+}
+
+t_a_refused_monitoring_call_shows_googles_answer_and_never_the_token() {
+  touch "$D/monitoring-fails"
+  install_ok
+  expect "fails" [ "$CODE" -ne 0 ] && expect "says what" grep -q "could not create the failed-run alert" <<< "$OUT" &&
+  expect "with Google's reason" grep -q "Cloud Monitoring API has not been used in project acme-billing" <<< "$OUT" &&
+  expect "no token" ! grep -qF "ya29.fake-token-not-real" <<< "$OUT"
+}
+
+t_a_failed_deploy_names_the_build_account_and_its_role() {
+  touch "$D/deploy-fails"
+  install_ok
+  expect "fails" [ "$CODE" -ne 0 ] && expect "names the account" grep -q "compute@developer.gserviceaccount.com" <<< "$OUT" &&
+  expect "names the role" grep -q "roles/cloudbuild.builds.builder" <<< "$OUT"
 }
 
 # ---- day to day ----

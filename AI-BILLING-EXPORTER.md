@@ -222,7 +222,7 @@ in your project, built by Cloud Build from the release's source package (no imag
 
 | Option | Meaning |
 |---|---|
-| `--region` | Cloud Run region, for example `us-central1` (the bucket is created there too) |
+| `--region` | Cloud Run region, for example `us-central1` (the bucket is created there too); it must also offer Cloud Scheduler |
 | `--project` | Project id (default: gcloud's current project) |
 | `--cloudpi-service-account` | CloudPi reads the files with this service account: it gets **Storage Object Viewer** on the bucket only |
 | `--schedule` | Daily run as a 5-field cron, UTC (default `"0 6 * * *"`) |
@@ -246,4 +246,6 @@ Gateway sources (cost per team and user) are not available on GCP yet.
 | `the Lambda zip is damaged` during install | The download was corrupted: run the install again |
 | `the Azure CLI is version ...; 2.64.0 or newer is needed` | Update the Azure CLI: `az upgrade` |
 | `waiting for the Key Vault permission to take effect` (Azure) | Normal on a new install: the new role reaches Key Vault within a few minutes |
-| `the job deploy failed: see Cloud Build and Cloud Run` (GCP) | Open Cloud Build's history in the project: usually a missing permission of the build's service account, or billing turned off |
+| `the job deploy failed: see Cloud Build's history` (GCP) | In newer projects the build runs as the Compute Engine default service account (`<project-number>-compute@developer.gserviceaccount.com`): grant it `roles/cloudbuild.builds.builder` and run the same command again. Billing must be on |
+| `waiting for the new service account to reach IAM` (GCP) | Normal right after a new install: IAM takes up to a minute to see a new service account |
+| `Cloud Monitoring answered: ...` during a GCP install | Google's reason for refusing the alert, usually an API still being enabled: run the install again in a minute |

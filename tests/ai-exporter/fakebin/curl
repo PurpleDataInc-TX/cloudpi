@@ -7,7 +7,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
     -X) method="$2"; shift 2 ;;
-    -H) [ "${2#@}" != "$2" ] && header="${2#@}"; shift 2 ;;
+    -H) case "$2" in @*) header="${2#@}" ;; X-Goog-User-Project:*) quota="${2#*: }" ;; esac; shift 2 ;;
     --data-binary) body="${2#@}"; shift 2 ;;
     --retry|--retry-delay) shift 2 ;;
     -*) shift ;;
@@ -17,7 +17,10 @@ done
 case "$url" in   # the Cloud Monitoring REST API (setup-ai-exporter-gcp.sh): record it, answer with a name
   *monitoring*/projects/*)
     D="${FAKE_GCLOUD_DIR:?}"
-    [ -f "$D/monitoring-fails" ] && { echo "curl: (22) The requested URL returned error: 403" >&2; exit 22; }
+    [ -f "$D/monitoring-fails" ] && {   # --fail-with-body: Google's error answer on stdout, then exit 22
+      echo '{"error": {"code": 403, "message": "Cloud Monitoring API has not been used in project acme-billing"}}'
+      echo "curl: (22) The requested URL returned error: 403" >&2; exit 22; }
+    echo "${quota:-none}" > "$D/quota-project"
     rest="${url##*/projects/}"; rest="${rest#*/}"          # the path after projects/<id>/
     echo "$method $rest header-file=$(basename "${header:-none}")" >> "$D/monitoring.log"
     [ -z "$header" ] || cp "$header" "$D/last-auth-header"

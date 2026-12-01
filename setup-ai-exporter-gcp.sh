@@ -28,6 +28,7 @@ WORK_ROOT="${AI_EXPORTER_DIR:-$SCRIPT_DIR/ai-exporter}"
 STATE_FILE="" PARAMS_STATE=""   # one pair per stack, set in main once --stack is known
 RELEASE_BASE="${AI_EXPORTER_RELEASE_BASE:-https://github.com/PurpleDataInc-TX/cloudpi/releases/download}"
 MONITORING_API="${AI_EXPORTER_MONITORING_API:-https://monitoring.googleapis.com/v3}"
+IAM_RETRIES="${AI_EXPORTER_IAM_RETRIES:-12}" IAM_RETRY_SECONDS="${AI_EXPORTER_IAM_RETRY_SECONDS:-10}"
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 
 DRY_RUN=false ASSUME_YES=false DELETE_DATA=false
@@ -58,6 +59,23 @@ mutate() {
     gc "$@"
 }
 
+# A role granted to a service account created moments earlier can fail while IAM does not see it yet ("Service account
+# ... does not exist"): retried for a while. Any other error stops at once.
+mutate_iam() {
+    if $DRY_RUN; then mutate "$@"; return 0; fi
+    local try=1 err
+    err="$(private_file ai-exporter-iam-error)"
+    until gc "$@" > /dev/null 2> "$err"; do
+        if [ "$try" -ge "$IAM_RETRIES" ] || ! grep -qiE "does not exist|not found|INVALID_ARGUMENT" "$err"; then
+            sed 's/^/  /' "$err" >&2; rm -f "$err"
+            return 1
+        fi
+        log_info "waiting for the new service account to reach IAM ($try/$IAM_RETRIES)..."
+        sleep "$IAM_RETRY_SECONDS"; try=$((try + 1))
+    done
+    rm -f "$err"
+}
+
 usage() {
     cat <<'EOF'
 Usage: ./setup-ai-exporter-gcp.sh <command> [options]
@@ -73,7 +91,7 @@ Commands
 Install options
   --release <tag>              REQUIRED. GitHub Release of cloudpi to install, for example ai-exporter-1.0.0
   --org-id <id>                REQUIRED. Your CloudPi organization id
-  --region <region>            REQUIRED. Cloud Run region, for example us-central1
+  --region <region>            REQUIRED. Cloud Run region, for example us-central1; it must also offer Cloud Scheduler
   --project <id>               project to install into (default: gcloud's current project)
   --providers <list>           anthropic,openai (default), anthropic or openai
   --stack <name>               name of this install (default cloudpi-ai-exporter; lowercase, at most 24 characters)
@@ -221,7 +239,7 @@ deploy_job() {  # deploy_job <env file>: build the package with Cloud Build and 
     mutate run jobs deploy "$(job_name)" --source "$(gc_path "$src")" --region "$REGION" \
         --service-account "$(job_sa)" --env-vars-file "$(gc_path "$env")" \
         --tasks 1 --max-retries 0 --task-timeout 4h --memory 2Gi --cpu 1 \
-        || die "the job deploy failed: see Cloud Build and Cloud Run in the console of project $PROJECT"
+        || die "the job deploy failed: see Cloud Build's history in project $PROJECT. In newer projects the build runs as the Compute Engine default service account (<project-number>-compute@developer.gserviceaccount.com), which then needs roles/cloudbuild.builds.builder: grant it and run the same command again"
 }
 
 store_key() {  # store_key <provider> <key>: a new secret version, through a private temporary file
@@ -243,8 +261,8 @@ ensure_secret() {  # ensure_secret <provider>: the secret, readable by the job's
         mutate secrets create "$id" --replication-policy automatic --labels "managed-by=$STACK" > /dev/null
         log_done "secret $id created" "create the secret $id"
     fi
-    mutate secrets add-iam-policy-binding "$id" --member "serviceAccount:$(job_sa)" \
-        --role roles/secretmanager.secretAccessor > /dev/null
+    mutate_iam secrets add-iam-policy-binding "$id" --member "serviceAccount:$(job_sa)" \
+        --role roles/secretmanager.secretAccessor || die "could not let the job read the secret $id"
 }
 
 ensure_bucket() {
@@ -260,19 +278,19 @@ ensure_bucket() {
     printf '{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 90, "matchesPrefix": ["%s/_runs/"]}}]}\n' \
         "$(json_escape "$OUTPUT_PREFIX")" > "$rule"
     mutate storage buckets update "gs://$OUTPUT_BUCKET" --lifecycle-file "$(gc_path "$rule")" > /dev/null
-    mutate storage buckets add-iam-policy-binding "gs://$OUTPUT_BUCKET" --member "serviceAccount:$(job_sa)" \
-        --role roles/storage.objectAdmin > /dev/null
+    mutate_iam storage buckets add-iam-policy-binding "gs://$OUTPUT_BUCKET" --member "serviceAccount:$(job_sa)" \
+        --role roles/storage.objectAdmin || die "could not let the job write the bucket $OUTPUT_BUCKET"
     if [ -n "$CLOUDPI_SA" ]; then
-        mutate storage buckets add-iam-policy-binding "gs://$OUTPUT_BUCKET" --member "serviceAccount:$CLOUDPI_SA" \
-            --role roles/storage.objectViewer > /dev/null
+        mutate_iam storage buckets add-iam-policy-binding "gs://$OUTPUT_BUCKET" --member "serviceAccount:$CLOUDPI_SA" \
+            --role roles/storage.objectViewer || die "could not let CloudPi ($CLOUDPI_SA) read the bucket"
         log_done "CloudPi ($CLOUDPI_SA) may read the FOCUS files" "let CloudPi ($CLOUDPI_SA) read the FOCUS files"
     fi
 }
 
 ensure_schedule() {
     local uri="https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/$(job_name):run" verb=create
-    mutate run jobs add-iam-policy-binding "$(job_name)" --region "$REGION" \
-        --member "serviceAccount:$(scheduler_sa)" --role roles/run.invoker > /dev/null
+    mutate_iam run jobs add-iam-policy-binding "$(job_name)" --region "$REGION" \
+        --member "serviceAccount:$(scheduler_sa)" --role roles/run.invoker || die "could not let the scheduler start the job"
     if query scheduler jobs describe "$(scheduler_job)" --location "$REGION" --format='value(name)' > /dev/null 2>&1; then
         verb=update
     fi
@@ -287,12 +305,13 @@ monitoring() {  # monitoring <method> <path> [json file]: the Cloud Monitoring R
     header="$(private_file ai-exporter-auth)"
     token="$(gcloud auth print-access-token 2>/dev/null)" || { rm -f "$header"; return 1; }
     printf 'Authorization: Bearer %s\n' "$token" > "$header"
-    if [ -n "$body" ]; then
-        out="$(curl -fsS -X "$method" -H "@$header" -H "Content-Type: application/json" --data-binary "@$body" \
-            "$MONITORING_API/projects/$PROJECT/$path")" || { rm -f "$header"; return 1; }
-    else
-        out="$(curl -fsS -X "$method" -H "@$header" "$MONITORING_API/projects/$PROJECT/$path")" \
-            || { rm -f "$header"; return 1; }
+    # The project pays the quota of these calls (a user's token otherwise counts against gcloud's own project).
+    local args=(-sS --fail-with-body -X "$method" -H "@$header" -H "X-Goog-User-Project: $PROJECT")
+    [ -z "$body" ] || args+=(-H "Content-Type: application/json" --data-binary "@$body")
+    if ! out="$(curl "${args[@]}" "$MONITORING_API/projects/$PROJECT/$path")"; then
+        rm -f "$header"
+        [ -z "$out" ] || log_error "Cloud Monitoring answered: $out"   # Google's error text: never the token
+        return 1
     fi
     rm -f "$header"
     echo "$out"
