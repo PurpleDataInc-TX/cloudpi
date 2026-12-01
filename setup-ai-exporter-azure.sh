@@ -75,7 +75,8 @@ Commands
 Install options
   --release <tag>              REQUIRED. GitHub Release of cloudpi to install, for example ai-exporter-1.0.0
   --org-id <id>                REQUIRED. Your CloudPi organization id
-  --location <region>          REQUIRED for a new resource group. Azure region, for example eastus
+  --location <region>          REQUIRED for a new resource group. Azure region, for example eastus; it must offer
+                               Flex Consumption (az functionapp list-flexconsumption-locations)
   --resource-group <name>      resource group to install into (default: the stack name); created if missing
   --subscription <id>          subscription (default: the Azure CLI's current one)
   --providers <list>           anthropic,openai (default), anthropic or openai
@@ -187,6 +188,9 @@ check_az() {
     fi
     user="$(query account show --query user.name --output tsv)" || die "subscription $SUBSCRIPTION is not available to the signed-in account"
     user_type="$(query account show --query user.type --output tsv)"
+    case "$user" in systemAssignedIdentity|userAssignedIdentity)
+        die "the Azure CLI is signed in with a managed identity (az login --identity): sign in as a user or a service principal to install" ;;
+    esac
     if [ "$user_type" = "servicePrincipal" ]; then
         DEPLOYER_TYPE="ServicePrincipal"; DEPLOYER_ID="$(az ad sp show --id "$user" --query id --output tsv)"
     else
@@ -298,7 +302,8 @@ store_key() {  # store_key <provider> <key>: through a private temporary file, n
     # A new role assignment (Key Vault Secrets Officer) can take a few minutes to reach Key Vault: retry until then.
     until az_sub keyvault secret set --vault-name "$vault" --name "$name" --file "$(az_path "$tmp")" \
             --encoding utf-8 --content-type "text/plain" --output none 2> "$WORKDIR/key-error"; do
-        if [ "$try" -ge "$KEY_RETRIES" ] || ! grep -qi "forbidden\|not authorized\|403" "$WORKDIR/key-error"; then
+        # Retried: the new role or the new vault not reachable yet (403, DNS, timeouts, 5xx); anything else stops.
+        if [ "$try" -ge "$KEY_RETRIES" ] || ! grep -qiE "forbidden|not authorized|403|resolve|getaddrinfo|name or service not known|timed out|timeout|connection|50[0-4]" "$WORKDIR/key-error"; then
             rm -f "$tmp"; sed 's/^/  /' "$WORKDIR/key-error" >&2
             die "could not store the $provider admin key in Key Vault $vault"
         fi
@@ -427,13 +432,14 @@ cmd_status() {
     [ -n "$account" ] || return 0
     echo "files:    abfss://$container@$account.dfs.core.windows.net/$prefix/"
     latest="$(query storage blob list --account-name "$account" --container-name "$container" --prefix "$prefix/_runs/" \
-        --auth-mode login --query "sort_by([], &properties.lastModified)[-1].name" --output tsv 2>/dev/null || true)"
+        --auth-mode login --query "sort_by([?ends_with(name, '.json')], &properties.lastModified)[-1].name" --output tsv 2>/dev/null || true)"
     if [ -z "$latest" ] || [ "$latest" = "None" ]; then echo "last run: none yet"; return 0; fi
     # A run writes one log per provider-month: show them all, so a failure is never hidden behind a newer success.
+    # Only .json names: the output account is Data Lake Gen2, whose listing also has an entry for each folder.
     local run_dir="${latest%/*}/" names name
     echo "last run: ${run_dir%/}"
     names="$(query storage blob list --account-name "$account" --container-name "$container" --prefix "$run_dir" \
-        --auth-mode login --query "[].name" --output tsv 2>/dev/null || true)"
+        --auth-mode login --query "[?ends_with(name, '.json')].name" --output tsv 2>/dev/null || true)"
     for name in $names; do
         echo "--- ${name##*/}"
         if query storage blob download --account-name "$account" --container-name "$container" --name "$name" \

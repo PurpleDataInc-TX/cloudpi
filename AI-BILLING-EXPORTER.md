@@ -176,7 +176,8 @@ one **deployment stack** in one resource group:
 | Application Insights and an alert | A failed run raises the alert (and e-mails `--alarm-email` if given) |
 
 **You need:** the Azure CLI **2.64 or newer**, signed in (`az login`) with **Owner** (or Contributor and User Access
-Administrator) on the resource group, because the template gives the function, you and CloudPi their roles.
+Administrator) on the resource group, because the template gives the function, you and CloudPi their roles. The region
+must offer Flex Consumption: `az functionapp list-flexconsumption-locations` lists them.
 
 ```bash
 ./setup-ai-exporter-azure.sh install --release ai-exporter-1.0.0 --org-id 44 --location eastus     --cloudpi-principal-id <object id of CloudPi's service principal>
@@ -194,7 +195,8 @@ Administrator) on the resource group, because the template gives the function, y
 `--providers`, `--backfill-months`, `--requester-mode`, `--alarm-email`, `--stack`, `--expect-sha256`,
 `--expect-template-sha256` and `--dry-run` work as on AWS. Day to day: `status`, `run-now`, `set-key <provider>`,
 `upgrade <tag>` and `uninstall [--delete-data]`, all with `--stack` when it is not the default. `uninstall` keeps the
-storage account with the FOCUS files unless `--delete-data`, purges the Key Vault, and leaves the resource group.
+storage account with the FOCUS files (you and CloudPi can still read them) unless `--delete-data`, purges the
+Key Vault, and leaves the resource group.
 Gateway sources (cost per team and user) are not available on Azure yet.
 
 ## Troubleshooting

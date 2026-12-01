@@ -13,8 +13,10 @@ case "$args" in
   "account show --query id"*)
     [ -f "$FAKE_AZ_DIR/signed-out" ] && { echo "ERROR: Please run 'az login' to setup account." >&2; exit 1; }
     echo "$SUB" ;;
-  "account show --query user.name"*) [ -f "$FAKE_AZ_DIR/sp" ] && echo "aaaaaaaa-0000-0000-0000-000000000001" || echo "installer@contoso.example" ;;
-  "account show --query user.type"*) [ -f "$FAKE_AZ_DIR/sp" ] && echo "servicePrincipal" || echo "user" ;;
+  "account show --query user.name"*)
+    if [ -f "$FAKE_AZ_DIR/mi" ]; then echo "systemAssignedIdentity"
+    elif [ -f "$FAKE_AZ_DIR/sp" ]; then echo "aaaaaaaa-0000-0000-0000-000000000001"; else echo "installer@contoso.example"; fi ;;
+  "account show --query user.type"*) { [ -f "$FAKE_AZ_DIR/sp" ] || [ -f "$FAKE_AZ_DIR/mi" ]; } && echo "servicePrincipal" || echo "user" ;;
   "ad signed-in-user show"*) echo "99999999-8888-7777-6666-555555555555" ;;
   "ad sp show"*) echo "12121212-3434-5656-7878-909090909090" ;;
   "group exists"*) [ -f "$FAKE_AZ_DIR/rg" ] && echo "true" || echo "false" ;;
@@ -46,6 +48,10 @@ case "$args" in
     if [ -f "$FAKE_AZ_DIR/kv-forbidden" ] && [ "$(cat "$FAKE_AZ_DIR/kv-forbidden")" -gt 0 ]; then
       echo $(( $(cat "$FAKE_AZ_DIR/kv-forbidden") - 1 )) > "$FAKE_AZ_DIR/kv-forbidden"
       echo "ERROR: (Forbidden) Caller is not authorized to perform action on resource." >&2; exit 1
+    fi
+    if [ -f "$FAKE_AZ_DIR/kv-dns" ] && [ "$(cat "$FAKE_AZ_DIR/kv-dns")" -gt 0 ]; then
+      echo $(( $(cat "$FAKE_AZ_DIR/kv-dns") - 1 )) > "$FAKE_AZ_DIR/kv-dns"
+      echo "ERROR: Failed to resolve 'aiexp-abc123.vault.azure.net' ([Errno 11001] getaddrinfo failed)" >&2; exit 1
     fi
     [ -f "$FAKE_AZ_DIR/kv-broken" ] && { echo "ERROR: (VaultNotFound) The vault was not found." >&2; exit 1; }
     name="$(arg_after --name "$@")"; src="$(arg_after --file "$@")"

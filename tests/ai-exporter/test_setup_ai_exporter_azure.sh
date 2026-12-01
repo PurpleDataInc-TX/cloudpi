@@ -195,6 +195,28 @@ t_key_store_waits_for_the_new_permission() {
   expect "stored in the end" [ -f "$FAKE_AZ_DIR/secret-openai-admin-key" ]
 }
 
+t_key_store_waits_while_a_new_vault_is_not_reachable_yet() {
+  echo 2 > "$FAKE_AZ_DIR/kv-dns"   # a brand-new vault's DNS name can take a moment to resolve
+  install_ok
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "waited" grep -q "waiting for the Key Vault" <<< "$OUT" &&
+  expect "stored in the end" [ -f "$FAKE_AZ_DIR/secret-anthropic-admin-key" ]
+}
+
+t_a_managed_identity_login_is_refused_clearly() {
+  touch "$FAKE_AZ_DIR/mi"
+  install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says why" grep -q "signed in with a managed identity" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "stack group create"
+}
+
+t_status_reads_only_json_run_logs_never_folder_entries() {
+  install_ok
+  run status
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "latest log by .json name" log_has "sort_by([?ends_with(name, '.json')], &properties.lastModified)" &&
+  expect "logs of the run by .json name" log_has "[?ends_with(name, '.json')].name"
+}
+
 t_key_store_gives_up_on_another_error() {
   touch "$FAKE_AZ_DIR/kv-broken"
   install_ok
