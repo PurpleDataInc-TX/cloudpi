@@ -11,8 +11,8 @@ case "$args" in
   "sts get-caller-identity"*"--query Account"*) echo "123456789012" ;;
   "sts get-caller-identity"*) echo "arn:aws:iam::123456789012:user/installer" ;;
   "configure get region"*) echo "us-east-1" ;;
-  "s3api head-bucket"*) [ -f "$FAKE_AWS_DIR/bucket" ] || exit 254 ;;
-  "s3api create-bucket"*) touch "$FAKE_AWS_DIR/bucket" ;;
+  "s3api head-bucket"*) [ -f "$FAKE_AWS_DIR/bucket-$(arg_after --bucket "$@")" ] || exit 254 ;;
+  "s3api create-bucket"*) touch "$FAKE_AWS_DIR/bucket-$(arg_after --bucket "$@")" ;;
   "s3api head-object"*) exit 254 ;;
   "s3api get-bucket-versioning"*)
     [ -f "$FAKE_AWS_DIR/versioning-denied" ] && { echo "An error occurred (AccessDenied)" >&2; exit 254; }
