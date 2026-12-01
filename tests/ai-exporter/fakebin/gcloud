@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# A stand-in for the gcloud CLI used by test_setup_ai_exporter_gcp.sh. It records every call in $FAKE_GCLOUD_LOG and
+# answers the reads the installer makes from files under $FAKE_GCLOUD_DIR. Nothing real is touched.
+set -u
+echo "gcloud $*" >> "$FAKE_GCLOUD_LOG"
+args="$*"
+D="$FAKE_GCLOUD_DIR"
+arg_after() { local want="$1"; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { echo "${2:-}"; return; }; shift; done; }
+RUNS="gs://cloudpi-ai-exporter-focus-acme-billing/ai-billing/_runs"
+
+case "$args" in
+  "auth list"*) [ -f "$D/signed-out" ] || echo "installer@acme.example" ;;
+  "auth print-access-token"*) echo "ya29.fake-token-not-real" ;;
+  "config get-value project"*) [ -f "$D/no-project" ] && echo "(unset)" || echo "acme-billing" ;;
+  "projects describe"*) [ -f "$D/no-access" ] && { echo "ERROR: (gcloud.projects.describe) PERMISSION_DENIED" >&2; exit 1; }; echo "acme-billing" ;;
+  "services enable"*) [ -f "$D/no-billing" ] && { echo "ERROR: FAILED_PRECONDITION: Billing account not found" >&2; exit 1; }; : ;;
+  "iam service-accounts describe"*) [ -f "$D/sa-$4" ] || exit 1; echo ok ;;
+  "iam service-accounts create"*) touch "$D/sa-$4@acme-billing.iam.gserviceaccount.com" ;;
+  "iam service-accounts delete"*) rm -f "$D/sa-$4" ;;
+  "storage buckets describe"*) [ -f "$D/bucket-${4#gs://}" ] || exit 1; echo "${4#gs://}" ;;
+  "storage buckets create"*) touch "$D/bucket-${4#gs://}" ;;
+  "storage buckets update"*) cp "$(arg_after --lifecycle-file "$@")" "$D/lifecycle.json" ;;
+  "storage buckets add-iam-policy-binding"*) echo "$(arg_after --member "$@") $(arg_after --role "$@")" >> "$D/bucket-iam" ;;
+  "storage buckets remove-iam-policy-binding"*) : ;;
+  "storage rm"*) rm -f "$D"/bucket-* ;;
+  "storage ls "*"_runs/ "*) [ -f "$D/no-runs" ] || printf '%s\n' "$RUNS/20261121T060000Z-aaaa/" "$RUNS/20261122T060012Z-3f9a1c2e/" ;;
+  "storage ls "*) printf '%s\n' "$RUNS/20261122T060012Z-3f9a1c2e/anthropic-2026-11.json" "$RUNS/20261122T060012Z-3f9a1c2e/openai-2026-11.json" ;;
+  "storage cat "*"anthropic"*) echo '{"status": "failed", "provider": "anthropic", "month": "2026-11"}' ;;
+  "storage cat "*) echo '{"status": "ok", "provider": "openai", "month": "2026-11"}' ;;
+  "secrets describe"*) [ -f "$D/secret-$3" ] || exit 1; echo "projects/acme-billing/secrets/$3" ;;
+  "secrets create"*) touch "$D/secret-$3" ;;
+  "secrets add-iam-policy-binding"*) echo "$3 $(arg_after --member "$@") $(arg_after --role "$@")" >> "$D/secret-iam" ;;
+  "secrets versions add"*)
+    [ -f "$D/secret-broken" ] && { echo "ERROR: (gcloud.secrets.versions.add) NOT_FOUND" >&2; exit 1; }
+    src="$(arg_after --data-file "$@")"; cp "$src" "$D/value-$4"; echo "$src" > "$D/last-key-path" ;;
+  "secrets delete"*) rm -f "$D/secret-$3" ;;
+  "run jobs deploy"*)
+    [ -f "$D/deploy-fails" ] && { echo "ERROR: (gcloud.run.jobs.deploy) Build failed" >&2; exit 1; }
+    src="$(arg_after --source "$@")"; ls -A "$src" > "$D/deployed-source"
+    cp "$(arg_after --env-vars-file "$@")" "$D/deployed-env.yaml"; touch "$D/job" ;;
+  "run jobs add-iam-policy-binding"*) echo "$(arg_after --member "$@") $(arg_after --role "$@")" >> "$D/job-iam" ;;
+  "run jobs execute"*) touch "$D/executed" ;;
+  "run jobs executions list"*) echo "NAME  COMPLETED  SUCCEEDED  FAILED"; echo "cloudpi-ai-exporter-abc12  2026-11-22T06:04:01Z  1  0" ;;
+  "run jobs delete"*) rm -f "$D/job" ;;
+  "scheduler jobs describe"*) [ -f "$D/schedule" ] || exit 1; echo ok ;;
+  "scheduler jobs create"*|"scheduler jobs update"*) echo "$args" > "$D/schedule" ;;
+  "scheduler jobs delete"*) rm -f "$D/schedule" ;;
+  *) : ;;
+esac
+exit 0
