@@ -87,6 +87,10 @@ project (`SubAccountId` / `SubAccountName`; Anthropic's default workspace is "De
 `ant_api_key_id`, `ant_api_key_name`, `ant_actor` (Anthropic) and `project`, `oai_project`, `oai_api_key_name`,
 `oai_user` (OpenAI).
 
+`RegionId` / `RegionName` say where the provider processed the requests, when the bill says so: for OpenAI the
+project's data residency (`GLOBAL`, `US`, `EU`, ...), for Anthropic the `inference_geo` the usage ran in. These are the
+providers' processing regions, not AWS regions; empty when the bill doesn't say.
+
 Only cost and usage totals are collected, never prompts or responses.
 
 ## Cost per team and user through an LLM gateway (optional)
