@@ -103,7 +103,8 @@ key: every call looks like one user. The exporter can split each bill line by th
 file shows which team, user or tag used it. The bill stays the truth: the split shares out the billed cost by each
 slice's tokens, and never changes the total.
 
-**1. Let LiteLLM write its logs to S3** (in your account; the exporter only reads them):
+**1. Let LiteLLM write its logs to S3** (in your account; the exporter only reads them; on Azure and GCP, see
+[Gateway sources on Azure](#install-on-azure) and [on GCP](#install-on-gcp)):
 
 ```yaml
 litellm_settings:
@@ -198,7 +199,30 @@ must offer Flex Consumption: `az functionapp list-flexconsumption-locations` lis
 `upgrade <tag>` and `uninstall [--delete-data]`, all with `--stack` when it is not the default. `uninstall` keeps the
 storage account with the FOCUS files (you and CloudPi can still read them) unless `--delete-data`, purges the
 Key Vault, and leaves the resource group.
-Gateway sources (cost per team and user) are not available on Azure yet.
+
+**Gateway sources on Azure.** LiteLLM's `azure_storage` logger (a **LiteLLM Enterprise** feature: it refuses to
+start without a premium licence) writes one file per call to a container of a Data Lake Gen2 storage account:
+
+```yaml
+litellm_settings:
+  callbacks: ["azure_storage"]
+  turn_off_message_logging: true     # usage only: no prompts or responses in the logs
+# environment: AZURE_STORAGE_ACCOUNT_NAME=acmellmlogs, AZURE_STORAGE_FILE_SYSTEM=litellm-logs, and its sign-in:
+# AZURE_STORAGE_TENANT_ID / AZURE_STORAGE_CLIENT_ID / AZURE_STORAGE_CLIENT_SECRET (or AZURE_STORAGE_ACCOUNT_KEY)
+```
+
+```bash
+./setup-ai-exporter-azure.sh add-gateway-source --name litellm-prod --type litellm \
+    --storage-account acmellmlogs --container litellm-logs --openai-projects proj_9xY
+```
+
+The function gets **Storage Blob Data Reader** on that container only, so you need Owner or User Access Administrator
+on the log storage account (`--log-subscription <id>` when it is in another subscription). The function reads it with
+its managed identity: the account must accept Entra ID sign-in, and if its firewall is on, let the function in.
+LiteLLM names its folders by the gateway's local date (with an account key) or writes no folders at all (with Entra
+ID), so the exporter dates each file by when it was written instead. Keep the logs **38 days** (a lifecycle
+management rule). `set-gateway-source`, `remove-gateway-source`, `add-account-map` and `list-gateway-sources` work as
+on AWS; each redeploys the installed release's template with the new gateway settings.
 
 ## Install on GCP
 
@@ -232,7 +256,27 @@ in your project, built by Cloud Build from the release's source package (no imag
 `--expect-sha256` and `--dry-run` work as on AWS. Day to day: `status`, `run-now`, `set-key <provider>`,
 `upgrade <tag>` and `uninstall [--delete-data]`. `uninstall` keeps the bucket with the FOCUS files (still readable by
 CloudPi) unless `--delete-data`; the job's built images stay in Artifact Registry (`cloud-run-source-deploy`).
-Gateway sources (cost per team and user) are not available on GCP yet.
+
+**Gateway sources on GCP.** LiteLLM's `gcs_bucket` logger (a **LiteLLM Enterprise** feature: it refuses to start
+without a premium licence) writes batches of calls to a GCS bucket, in one folder per UTC day:
+
+```yaml
+litellm_settings:
+  callbacks: ["gcs_bucket"]
+  turn_off_message_logging: true     # usage only: no prompts or responses in the logs
+# environment: GCS_BUCKET_NAME=acme-llm-logs (or acme-llm-logs/gateway-logs: the folder goes to --prefix), and
+# GCS_PATH_SERVICE_ACCOUNT when the gateway does not run with a Google identity of its own
+```
+
+```bash
+./setup-ai-exporter-gcp.sh add-gateway-source --name litellm-prod --type litellm \
+    --bucket acme-llm-logs --openai-projects proj_9xY
+```
+
+The job's service account gets **Storage Object Viewer** on that bucket, so you need permission to change the
+bucket's IAM policy (it may be in another project). Keep the logs **38 days** (a lifecycle rule). `set-gateway-source`,
+`remove-gateway-source`, `add-account-map` and `list-gateway-sources` work as on AWS; each changes only the job's
+settings (no new build).
 
 ## Troubleshooting
 

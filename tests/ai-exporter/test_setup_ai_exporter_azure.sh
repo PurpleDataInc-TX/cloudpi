@@ -13,13 +13,15 @@ PASS=0 FAIL=0 FAILED=()
 
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 
-make_release() {  # make_release <tag> <version> [package content] [azure: yes|no]
+make_release() {  # make_release <tag> <version> [package content] [azure: yes|no] [gateway parameters: yes|no]
   local dir="$FAKE_RELEASE_DIR/$1" zip="ai-exporter-$2.zip" azip="ai-exporter-azure-$2.zip"
+  local params='"parameters": {"gatewaySources": {"type": "array"}, "gatewayAccountMap": {"type": "array"}}'
+  [ "${5:-yes}" = "yes" ] || params='"parameters": {}'
   mkdir -p "$dir"
   printf '%s' "zip bytes of $2" > "$dir/$zip"
   printf 'AWSTemplateFormatVersion: "2010-09-09"\n' > "$dir/ai-exporter-template.yaml"
   printf '%s' "${3:-azure package of $2}" > "$dir/$azip"
-  printf '{"$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#", "version": "%s"}\n' "$2" \
+  printf '{"$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#", "version": "%s", %s}\n' "$2" "$params" \
     > "$dir/ai-exporter-azure-template.json"
   if [ "${4:-yes}" = "yes" ]; then
     printf '{"tag": "%s", "version": "%s", "zip_file": "%s", "zip_sha256": "%s", "template_file": "ai-exporter-template.yaml", "template_sha256": "%s", "azure_zip_file": "%s", "azure_zip_sha256": "%s", "azure_template_file": "ai-exporter-azure-template.json", "azure_template_sha256": "%s"}\n' \
@@ -83,11 +85,6 @@ t_bad_values_refused_before_any_az_call() {
   run install --release ai-exporter-1.0.0 --org-id 44 --stack "an-extremely-long-stack-name-over-forty-chars"
   expect "long stack refused" [ "$CODE" -eq 2 ] &&
   expect "az never called" [ ! -s "$FAKE_AZ_LOG" ]
-}
-
-t_gateway_commands_say_not_on_azure_yet() {
-  run add-gateway-source --name litellm
-  expect "refused" [ "$CODE" -ne 0 ] && expect "says not yet" grep -q "not available on Azure yet" <<< "$OUT"
 }
 
 t_old_azure_cli_refused() {
@@ -357,6 +354,156 @@ t_uninstall_dry_run_deletes_nothing() {
   run uninstall --yes --delete-data --dry-run
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "stack still there" [ -f "$FAKE_AZ_DIR/stack" ] &&
   expect "state kept" [ -f "$STATE" ]
+}
+
+# ---- gateway sources (spec 147 Task 26a) ----
+
+PRINCIPAL="abababab-cdcd-efef-0101-232323232323"
+LOGS_ID="/subscriptions/$SUB/resourceGroups/logs-rg/providers/Microsoft.Storage/storageAccounts/acmellmlogs/blobServices/default/containers/litellm-logs"
+GW_STATE_FILE() { echo "$T/.cloudpi-ai-exporter-azure.cloudpi-ai-exporter.gateway.state"; }
+add_gw() { run add-gateway-source --name "${1:-litellm}" --type litellm --storage-account acmellmlogs --container "${2:-litellm-logs}" "${@:3}"; }
+gw_param_has() { grep -F '"gatewaySources"' "$FAKE_AZ_DIR/params.json" | grep -qF -- "$1"; }
+map_param_has() { grep -F '"gatewayAccountMap"' "$FAKE_AZ_DIR/params.json" | grep -qF -- "$1"; }
+grants() { grep -c "^az role assignment create" "$FAKE_AZ_LOG"; }
+revokes() { grep -c "^az role assignment delete" "$FAKE_AZ_LOG"; }
+
+t_gateway_commands_need_an_install() {
+  add_gw litellm litellm-logs --openai-all
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says install first" grep -q "no install found" <<< "$OUT"
+}
+
+t_add_gateway_source_grants_the_container_and_redeploys_with_the_source() {
+  install_ok; : > "$FAKE_AZ_LOG"
+  add_gw litellm litellm-logs --openai-projects proj_1,proj_2 --no-person-ids admin
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "read access on that container only" log_has "role assignment create --assignee-object-id $PRINCIPAL --assignee-principal-type ServicePrincipal --role 2a2b9908-6ea1-4ae2-8e65-a410df84e7d1 --scope $LOGS_ID --output none --subscription $SUB" &&
+  expect "source in the template" gw_param_has '{"name":"litellm","type":"litellm","storage":"blob","account":"acmellmlogs","bucket":"litellm-logs","prefix":"","scope":{"openai":{"projects":["proj_1","proj_2"]}},"no_person_ids":["admin"]}' &&
+  expect "empty account map" map_param_has '"gatewayAccountMap": {"value": []}' &&
+  expect "the install's own deployer kept" params_has deployerObjectId '"99999999-8888-7777-6666-555555555555"' &&
+  expect "other settings kept" params_has orgId '"44"' &&
+  expect "code not uploaded again" ! log_has "config-zip" &&
+  expect "every call names the subscription" every_change_names_the_subscription &&
+  run list-gateway-sources
+  expect "listed" grep -q "litellm: litellm logs at abfss://litellm-logs@acmellmlogs.dfs.core.windows.net/" <<< "$OUT"
+}
+
+t_gateway_values_refused_before_any_az_call() {
+  install_ok; : > "$FAKE_AZ_LOG"
+  run add-gateway-source --name litellm --type litellm --storage-account Bad_Name --container c1 --openai-all
+  expect "bad account refused" [ "$CODE" -eq 2 ] &&
+  run add-gateway-source --name litellm --type litellm --storage-account acmellmlogs --openai-all
+  expect "container required" [ "$CODE" -eq 2 ] && expect "names --container" grep -q -- "--container" <<< "$OUT" &&
+  add_gw litellm litellm-logs
+  expect "scope required" [ "$CODE" -eq 2 ] &&
+  add_gw litellm litellm-logs --openai-all --openai-projects p1
+  expect "one scope per provider" [ "$CODE" -eq 2 ] &&
+  add_gw litellm litellm-logs --openai-all --log-subscription not-a-guid
+  expect "bad subscription refused" [ "$CODE" -eq 2 ] &&
+  expect "az never called" [ ! -s "$FAKE_AZ_LOG" ]
+}
+
+t_an_unknown_log_account_is_refused_before_any_change() {
+  install_ok; touch "$FAKE_AZ_DIR/no-log-account"; rm -f "$FAKE_AZ_DIR/params.json"
+  add_gw litellm litellm-logs --openai-all
+  expect "refused" [ "$CODE" -ne 0 ] && expect "points at --log-subscription" grep -q -- "--log-subscription" <<< "$OUT" &&
+  expect "no role" [ "$(grants)" -eq 0 ] && expect "no deploy" [ ! -f "$FAKE_AZ_DIR/params.json" ] &&
+  expect "nothing saved" [ ! -f "$(GW_STATE_FILE)" ]
+}
+
+t_a_log_account_in_another_subscription() {
+  install_ok
+  add_gw litellm litellm-logs --openai-all --log-subscription 77777777-2222-3333-4444-555555555555
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "looked up there" log_has "storage account show --name acmellmlogs --subscription 77777777-2222-3333-4444-555555555555" &&
+  expect "granted there" log_has "--scope /subscriptions/77777777-2222-3333-4444-555555555555/resourceGroups/logs-rg/"
+}
+
+t_a_refused_role_grant_changes_nothing() {
+  install_ok; touch "$FAKE_AZ_DIR/role-fails"; rm -f "$FAKE_AZ_DIR/params.json"
+  add_gw litellm litellm-logs --openai-all
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says what role is needed" grep -q "User Access Administrator" <<< "$OUT" &&
+  expect "no deploy" [ ! -f "$FAKE_AZ_DIR/params.json" ] && expect "nothing saved" [ ! -f "$(GW_STATE_FILE)" ]
+}
+
+t_an_old_release_without_gateways_is_refused() {
+  make_release ai-exporter-0.9.0 0.9.0 "" yes no
+  run install --release ai-exporter-0.9.0 --org-id 44 --location eastus
+  expect "installed ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "an old template gets no gateway parameters" ! grep -q gatewaySources "$FAKE_AZ_DIR/params.json" &&
+  add_gw litellm litellm-logs --openai-all
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says upgrade" grep -q "upgrade it first" <<< "$OUT" &&
+  expect "no role" [ "$(grants)" -eq 0 ]
+}
+
+t_overlapping_scopes_are_refused() {
+  install_ok
+  add_gw one litellm-logs --openai-projects p1,p2; expect "first ok ($OUT)" [ "$CODE" -eq 0 ] &&
+  add_gw two other-logs --openai-projects p2
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says overlap" grep -q "overlap the gateway source one" <<< "$OUT" &&
+  add_gw three other-logs --anthropic-all
+  expect "another provider is fine ($OUT)" [ "$CODE" -eq 0 ]
+}
+
+t_add_needs_a_new_name_and_set_an_existing_one() {
+  install_ok
+  run set-gateway-source --name litellm --type litellm --storage-account acmellmlogs --container litellm-logs --openai-all
+  expect "set refused" [ "$CODE" -ne 0 ] && expect "says add" grep -q "use add-gateway-source" <<< "$OUT" &&
+  add_gw litellm litellm-logs --openai-all && add_gw litellm litellm-logs --openai-all
+  expect "second add refused" [ "$CODE" -ne 0 ] && expect "says set" grep -q "use set-gateway-source" <<< "$OUT"
+}
+
+t_set_moves_the_read_access_to_the_new_container() {
+  install_ok; add_gw litellm litellm-logs --openai-all
+  run set-gateway-source --name litellm --type litellm --storage-account acmellmlogs --container new-logs --openai-all
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "new container granted" log_has "--scope ${LOGS_ID%/litellm-logs}/new-logs --output none" &&
+  expect "old container revoked" log_has "role assignment delete --assignee $PRINCIPAL --role 2a2b9908-6ea1-4ae2-8e65-a410df84e7d1 --scope $LOGS_ID --output none" &&
+  expect "template has the new container" gw_param_has '"bucket":"new-logs"'
+}
+
+t_remove_drops_the_source_its_account_map_and_its_read_access() {
+  install_ok; add_gw litellm litellm-logs --openai-all
+  run add-account-map --source litellm --provider openai --account proj_1 --key-alias team-a
+  expect "map added ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "map in the template" map_param_has '{"source":"litellm","provider":"openai","account":"proj_1","match":{"key_alias":"team-a"}}' &&
+  run remove-gateway-source --name litellm
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "no source" gw_param_has '"gatewaySources": {"value": []}' &&
+  expect "no map" map_param_has '"gatewayAccountMap": {"value": []}' &&
+  expect "read access removed" [ "$(revokes)" -eq 1 ] &&
+  run list-gateway-sources
+  expect "none left" grep -q "no gateway sources" <<< "$OUT"
+}
+
+t_a_container_read_by_two_sources_keeps_its_access_until_the_last_goes() {
+  install_ok; add_gw one litellm-logs --openai-all; add_gw two litellm-logs --anthropic-all
+  run remove-gateway-source --name one
+  expect "kept ($OUT)" [ "$(revokes)" -eq 0 ] &&
+  run remove-gateway-source --name two
+  expect "removed with the last" [ "$(revokes)" -eq 1 ]
+}
+
+t_upgrade_keeps_the_gateway_sources() {
+  install_ok; add_gw litellm litellm-logs --openai-all
+  make_release ai-exporter-1.1.0 1.1.0
+  run upgrade ai-exporter-1.1.0
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "source still there" gw_param_has '"name":"litellm"'
+}
+
+t_uninstall_removes_the_log_read_access_first() {
+  install_ok; add_gw litellm litellm-logs --openai-all
+  run uninstall --yes
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "revoked" [ "$(revokes)" -eq 1 ] &&
+  expect "before the identity goes" [ "$(grep -n '^az role assignment delete' "$FAKE_AZ_LOG" | cut -d: -f1)" -lt "$(grep -n '^az stack group delete' "$FAKE_AZ_LOG" | cut -d: -f1)" ] &&
+  expect "gateway state removed" [ ! -f "$(GW_STATE_FILE)" ]
+}
+
+t_gateway_dry_run_changes_nothing() {
+  install_ok; cp "$FAKE_AZ_DIR/params.json" "$T/before.json"
+  add_gw litellm litellm-logs --openai-all --dry-run
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "no role" [ "$(grants)" -eq 0 ] &&
+  expect "no deploy" cmp -s "$T/before.json" "$FAKE_AZ_DIR/params.json" &&
+  expect "nothing saved" [ ! -f "$(GW_STATE_FILE)" ] && expect "shows the source" grep -q "gatewaySources" <<< "$OUT"
 }
 
 # ---- runner ----

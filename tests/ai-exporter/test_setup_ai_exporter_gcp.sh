@@ -88,11 +88,6 @@ t_bad_values_refused_before_any_gcloud_call() {
   expect "gcloud never called" [ ! -s "$FAKE_GCLOUD_LOG" ]
 }
 
-t_gateway_commands_say_not_on_gcp_yet() {
-  run add-gateway-source --name litellm
-  expect "refused" [ "$CODE" -ne 0 ] && expect "says not yet" grep -q "not available on GCP yet" <<< "$OUT"
-}
-
 t_signed_out_gcloud_refused() {
   touch "$D/signed-out"; install_ok
   expect "refused" [ "$CODE" -ne 0 ] && expect "says gcloud auth login" grep -q "gcloud auth login" <<< "$OUT"
@@ -367,6 +362,140 @@ t_uninstall_dry_run_deletes_nothing() {
   run uninstall --yes --delete-data --dry-run
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "job still there" [ -f "$D/job" ] &&
   expect "bucket still there" [ -f "$D/bucket-$BUCKET" ] && expect "state kept" [ -f "$STATE" ]
+}
+
+# ---- gateway sources (spec 147 Task 26a) ----
+
+LOGS="acme-llm-logs"
+GW_STATE_FILE() { echo "$T/.cloudpi-ai-exporter-gcp.cloudpi-ai-exporter.gateway.state"; }
+add_gw() { run add-gateway-source --name "${1:-litellm}" --type litellm --bucket "${2:-$LOGS}" "${@:3}"; }
+grants_on() { grep -c "^gcloud storage buckets add-iam-policy-binding gs://$1 --member serviceAccount:$JOB_SA --role roles/storage.objectViewer" "$FAKE_GCLOUD_LOG"; }
+revokes_on() { grep -c "^gcloud storage buckets remove-iam-policy-binding gs://$1 --member serviceAccount:$JOB_SA --role roles/storage.objectViewer" "$FAKE_GCLOUD_LOG"; }
+logs_bucket() { touch "$D/bucket-$1"; }
+
+t_gateway_commands_need_an_install() {
+  add_gw litellm "$LOGS" --openai-all
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says install first" grep -q "no install found" <<< "$OUT"
+}
+
+t_add_gateway_source_grants_the_bucket_and_updates_only_the_settings() {
+  install_ok --backfill-months 4; logs_bucket "$LOGS"; rm -f "$D/deployed-source"; : > "$FAKE_GCLOUD_LOG"
+  add_gw litellm "$LOGS" --prefix gateway-logs --openai-projects proj_1 --no-person-ids admin
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "read access on that bucket" [ "$(grants_on "$LOGS")" -eq 1 ] &&
+  expect "settings updated" [ -f "$D/updated" ] && expect "no new build" [ ! -f "$D/deployed-source" ] &&
+  expect "source in the config" env_has '"gateway_sources": [{"name":"litellm","type":"litellm","storage":"gcs","bucket":"acme-llm-logs","prefix":"gateway-logs","scope":{"openai":{"projects":["proj_1"]}},"no_person_ids":["admin"]}], "gateway_account_map": []}' &&
+  expect "other settings kept" env_has '"backfill_months": 4' &&
+  expect "saved for upgrades" grep -qF '"gateway_sources"' "$PARAMS" &&
+  expect "every call names the project" every_call_names_the_project &&
+  run list-gateway-sources
+  expect "listed" grep -q "litellm: litellm logs at gs://acme-llm-logs/gateway-logs/" <<< "$OUT"
+}
+
+t_the_config_with_a_gateway_is_valid_json() {
+  install_ok; logs_bucket "$LOGS"
+  add_gw litellm "$LOGS" --openai-all
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "valid JSON" python -c "import json, sys; line = [l for l in open(sys.argv[1]) if l.startswith('AI_EXPORTER_CONFIG')][0]; json.loads(line.split(': ', 1)[1].strip()[1:-1])" "$D/deployed-env.yaml"
+}
+
+t_gateway_values_refused_before_any_gcloud_call() {
+  install_ok; : > "$FAKE_GCLOUD_LOG"
+  add_gw litellm "gs://$LOGS" --openai-all
+  expect "gs:// refused" [ "$CODE" -eq 2 ] &&
+  add_gw litellm "$LOGS/folder" --openai-all
+  expect "a folder in the bucket name refused" [ "$CODE" -eq 2 ] && expect "points at --prefix" grep -q -- "--prefix" <<< "$OUT" &&
+  add_gw litellm "$LOGS"
+  expect "scope required" [ "$CODE" -eq 2 ] &&
+  add_gw litellm "$LOGS" --anthropic-all --anthropic-keys k1
+  expect "one scope per provider" [ "$CODE" -eq 2 ] &&
+  expect "gcloud never called" [ ! -s "$FAKE_GCLOUD_LOG" ]
+}
+
+t_a_bucket_that_cannot_be_seen_is_refused_before_any_change() {
+  install_ok; rm -f "$D/updated"
+  add_gw litellm "$LOGS" --openai-all
+  expect "refused" [ "$CODE" -ne 0 ] && expect "names it" grep -q "the bucket $LOGS was not found" <<< "$OUT" &&
+  expect "no grant" [ "$(grants_on "$LOGS")" -eq 0 ] && expect "no update" [ ! -f "$D/updated" ] &&
+  expect "nothing saved" [ ! -f "$(GW_STATE_FILE)" ]
+}
+
+t_a_refused_grant_changes_nothing() {
+  install_ok; logs_bucket "$LOGS"; touch "$D/iam-denied"; rm -f "$D/updated"
+  add_gw litellm "$LOGS" --openai-all
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says what is needed" grep -q "change its IAM policy" <<< "$OUT" &&
+  expect "no update" [ ! -f "$D/updated" ] && expect "nothing saved" [ ! -f "$(GW_STATE_FILE)" ]
+}
+
+t_overlapping_scopes_are_refused() {
+  install_ok; logs_bucket "$LOGS"; logs_bucket other-logs
+  add_gw one "$LOGS" --anthropic-workspaces wrkspc_1; expect "first ok ($OUT)" [ "$CODE" -eq 0 ] &&
+  add_gw two other-logs --anthropic-all
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says overlap" grep -q "overlap the gateway source one" <<< "$OUT" &&
+  add_gw three other-logs --openai-all
+  expect "another provider is fine ($OUT)" [ "$CODE" -eq 0 ]
+}
+
+t_set_moves_the_read_access_to_the_new_bucket() {
+  install_ok; logs_bucket "$LOGS"; logs_bucket new-logs
+  add_gw litellm "$LOGS" --openai-all
+  run set-gateway-source --name litellm --type litellm --bucket new-logs --openai-all
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "new bucket granted" [ "$(grants_on new-logs)" -eq 1 ] && expect "old bucket revoked" [ "$(revokes_on "$LOGS")" -eq 1 ] &&
+  expect "config has the new bucket" env_has '"bucket":"new-logs"'
+}
+
+t_remove_drops_the_source_its_account_map_and_its_read_access() {
+  install_ok; logs_bucket "$LOGS"
+  add_gw litellm "$LOGS" --openai-all
+  run add-account-map --source litellm --provider openai --account proj_1 --model-id gpt-prod
+  expect "map added ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "map in the config" env_has '"gateway_account_map": [{"source":"litellm","provider":"openai","account":"proj_1","match":{"model_id":"gpt-prod"}}]' &&
+  run remove-gateway-source --name litellm
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "no gateway in the config" ! env_has "gateway_sources" &&
+  expect "read access removed" [ "$(revokes_on "$LOGS")" -eq 1 ] &&
+  run list-gateway-sources
+  expect "none left" grep -q "no gateway sources" <<< "$OUT"
+}
+
+t_a_bucket_read_by_two_sources_keeps_its_access_until_the_last_goes() {
+  install_ok; logs_bucket "$LOGS"
+  add_gw one "$LOGS" --openai-all; add_gw two "$LOGS" --anthropic-all
+  run remove-gateway-source --name one
+  expect "kept ($OUT)" [ "$(revokes_on "$LOGS")" -eq 0 ] &&
+  run remove-gateway-source --name two
+  expect "removed with the last" [ "$(revokes_on "$LOGS")" -eq 1 ]
+}
+
+t_upgrade_keeps_the_gateway_sources() {
+  install_ok; logs_bucket "$LOGS"; add_gw litellm "$LOGS" --openai-all
+  make_release ai-exporter-1.1.0 1.1.0
+  run upgrade ai-exporter-1.1.0
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "source still there" env_has '"name":"litellm"'
+}
+
+t_reinstall_keeps_the_gateway_sources() {
+  install_ok; logs_bucket "$LOGS"; add_gw litellm "$LOGS" --openai-all
+  install_ok --backfill-months 6
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "source still there" env_has '"name":"litellm"' &&
+  expect "new setting" env_has '"backfill_months": 6'
+}
+
+t_uninstall_removes_the_log_read_access_before_the_service_account() {
+  install_ok; logs_bucket "$LOGS"; add_gw litellm "$LOGS" --openai-all
+  run uninstall --yes
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "revoked" [ "$(revokes_on "$LOGS")" -eq 1 ] &&
+  expect "before the account goes" [ "$(grep -n "^gcloud storage buckets remove-iam-policy-binding gs://$LOGS" "$FAKE_GCLOUD_LOG" | cut -d: -f1)" -lt "$(grep -n "^gcloud iam service-accounts delete $JOB_SA" "$FAKE_GCLOUD_LOG" | cut -d: -f1)" ] &&
+  expect "gateway state removed" [ ! -f "$(GW_STATE_FILE)" ]
+}
+
+t_gateway_dry_run_changes_nothing() {
+  install_ok; logs_bucket "$LOGS"; rm -f "$D/updated"
+  add_gw litellm "$LOGS" --openai-all --dry-run
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "no grant" [ "$(grants_on "$LOGS")" -eq 0 ] &&
+  expect "no update" [ ! -f "$D/updated" ] && expect "nothing saved" [ ! -f "$(GW_STATE_FILE)" ] &&
+  expect "shows the config" grep -q "gateway_sources" <<< "$OUT"
 }
 
 # ---- runner ----

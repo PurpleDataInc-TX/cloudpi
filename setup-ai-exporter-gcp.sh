@@ -12,6 +12,7 @@
 #   ./setup-ai-exporter-gcp.sh run-now               # start today's run now
 #   ./setup-ai-exporter-gcp.sh status
 #   ./setup-ai-exporter-gcp.sh uninstall [--delete-data]
+#   ./setup-ai-exporter-gcp.sh add-gateway-source --name litellm --type litellm --bucket acme-llm-logs --openai-all
 #
 # The release's GCP package (ai-exporter-gcp-<version>.tar.gz: a Dockerfile, the exporter and its pinned versions) is
 # downloaded into ./ai-exporter/<tag>, checked against the SHA-256 in the release manifest (pin it with
@@ -19,7 +20,8 @@
 # (`gcloud run jobs deploy --source`): no image of ours is pulled from a registry.
 # Admin keys go to Secret Manager only through private temporary files: never on a command line, never in a log,
 # never in the state file. They are read from a hidden prompt (or ANTHROPIC_ADMIN_KEY / OPENAI_ADMIN_KEY).
-# Each stack has its own state files (.cloudpi-ai-exporter-gcp.<stack>.state and .params.state: ids and settings).
+# Each stack has its own state files (.cloudpi-ai-exporter-gcp.<stack>.state, .params.state and .gateway.state: ids and
+# settings).
 # Needs: the gcloud CLI, signed in (gcloud auth login) as an Owner of the project, curl, sha256sum (or shasum).
 # =============================================================================
 set -euo pipefail
@@ -88,6 +90,22 @@ Commands
   status             the job's last executions and the newest run logs
   uninstall          delete everything; the bucket with the FOCUS files is kept unless --delete-data
 
+Gateway sources (split each bill line per team / user by LLM-gateway logs; see AI-BILLING-EXPORTER.md)
+  add-gateway-source     read a gateway's logs: --name <name> --type litellm|cloudpi_record --bucket <log bucket>
+                         (LiteLLM's GCS_BUCKET_NAME; its folder, if any, as --prefix) and a scope: which bill lines
+                         it may split, one per provider:
+                           --openai-projects <ids> | --openai-keys <ids> | --openai-all
+                           --anthropic-workspaces <ids> | --anthropic-keys <ids> | --anthropic-all
+                         optional: --prefix <folder> (only that folder is read), --no-person-ids <ids>
+                         The job's service account gets Storage Object Viewer on that bucket: you need permission to
+                         change the bucket's IAM policy.
+  set-gateway-source     the same options: replace a source's settings
+  remove-gateway-source  --name <name>: stop reading it and remove its read access
+  add-account-map        --source <name> --provider anthropic|openai --account <workspace or project id>
+                         and --model-id / --api-base / --key-alias: which gateway calls belong to which account
+  list-gateway-sources   the sources and account map of this install
+  These change only the job's settings (gcloud run jobs update: no new build), and keep the other settings.
+
 Install options
   --release <tag>              REQUIRED. GitHub Release of cloudpi to install, for example ai-exporter-1.0.0
   --org-id <id>                REQUIRED. Your CloudPi organization id
@@ -112,7 +130,7 @@ General options
   -h, --help
 
 Admin keys: the script asks for them with a hidden prompt. Without a terminal, set ANTHROPIC_ADMIN_KEY and/or
-OPENAI_ADMIN_KEY in the environment instead. Gateway sources (cost per team / user) are not available on GCP yet.
+OPENAI_ADMIN_KEY in the environment instead.
 EOF
 }
 
@@ -223,7 +241,7 @@ write_env_file() {  # write_env_file <file>: the job's environment (no secrets: 
     config="{\"org_id\": \"$(json_escape "$ORG_ID")\", \"output\": {\"bucket\": \"$OUTPUT_BUCKET\", \"prefix\": \"$(json_escape "$OUTPUT_PREFIX")\"},"
     config="$config \"requester_mode\": \"$REQUESTER_MODE\", \"backfill_months\": $BACKFILL, \"sources\": {"
     config="$config \"anthropic\": {\"enabled\": $ant, \"secret_name\": \"$ant_secret\"},"
-    config="$config \"openai\": {\"enabled\": $oai, \"secret_name\": \"$oai_secret\"}}}"
+    config="$config \"openai\": {\"enabled\": $oai, \"secret_name\": \"$oai_secret\"}}$(gw_config)}"
     {
         printf 'AI_EXPORTER_CONFIG: %s\n' "$(yaml_quote "$config")"
         printf 'OUTPUT_BUCKET: %s\n' "$(yaml_quote "$OUTPUT_BUCKET")"
@@ -364,6 +382,7 @@ save_state() {  # ids and names only, never a key
     $DRY_RUN && return 0
     (umask 077; printf '%s\n' "STACK=$STACK" "PROJECT=$PROJECT" "REGION=$REGION" "RELEASE=$RELEASE" "ORG_ID=$ORG_ID" \
         "PROVIDERS=$PROVIDERS" "OUTPUT_BUCKET=$OUTPUT_BUCKET" "OUTPUT_PREFIX=$OUTPUT_PREFIX" "SCHEDULE=$SCHEDULE" \
+        "BACKFILL=$BACKFILL" "REQUESTER_MODE=$REQUESTER_MODE" \
         "ALERT_POLICY=$POLICY" "ALERT_CHANNEL=$CHANNEL" > "$STATE_FILE")
 }
 state_get() { if [ -f "$STATE_FILE" ]; then sed -n "s/^$1=//p" "$STATE_FILE" | head -n 1; fi; }
@@ -374,6 +393,215 @@ load_state() {
     PROJECT="$saved"; REGION="$(state_get REGION)"; RELEASE="$(state_get RELEASE)"; ORG_ID="$(state_get ORG_ID)"
     PROVIDERS="$(state_get PROVIDERS)"; OUTPUT_BUCKET="$(state_get OUTPUT_BUCKET)"; OUTPUT_PREFIX="$(state_get OUTPUT_PREFIX)"
     SCHEDULE="$(state_get SCHEDULE)"; POLICY="$(state_get ALERT_POLICY)"; CHANNEL="$(state_get ALERT_CHANNEL)"
+    BACKFILL="$(state_get BACKFILL)"; REQUESTER_MODE="$(state_get REQUESTER_MODE)"
+}
+
+# -- gateway sources (spec 147 Task 26a) -----------------------------------------------------------------------------
+# The same commands as setup-ai-exporter.sh on AWS. A source is the GCS bucket LiteLLM's gcs_bucket logger writes to
+# (GCS_BUCKET_NAME "bucket" or "bucket/folder"), in any project; the job's service account gets
+# roles/storage.objectViewer on that bucket. The settings are kept in the stack's gateway state file (written by this
+# script only, so no JSON parser is needed): GW_SOURCE_<name>=<its JSON>, GW_BUCKET_ / GW_PREFIX_<name>,
+# GW_SCOPE_<name>_<provider> for the overlap check, and GW_MAP=<one account-map entry> lines. The job's
+# AI_EXPORTER_CONFIG gets gateway_sources / gateway_account_map from them.
+GW_STATE="" GW_NEXT=""
+GW_NAME="" GW_TYPE="" GW_BUCKET="" GW_PREFIX="" GW_NO_PERSON=""
+ANT_WS="" ANT_KEYS="" ANT_ALL=false OAI_PROJ="" OAI_KEYS="" OAI_ALL=false
+MAP_SOURCE="" MAP_PROVIDER="" MAP_ACCOUNT="" MAP_MODEL="" MAP_API="" MAP_KEY_ALIAS=""
+GW_ID_LIST='^[A-Za-z0-9_.:-]+(,[A-Za-z0-9_.:-]+)*$'
+
+json_list() {  # json_list a,b,c -> ["a","b","c"]
+    local out="" item IFS=','
+    for item in $1; do out+="${out:+,}\"$(json_escape "$item")\""; done
+    printf '[%s]' "$out"
+}
+
+gw_scope_rule() {  # gw_scope_rule <provider> <ids for workspaces/projects> <key ids> <all?>: prints kind:ids, or ""
+    local provider="$1" accounts="$2" keys="$3" all="$4" kinds=0
+    [ -z "$accounts" ] || kinds=$((kinds + 1)); [ -z "$keys" ] || kinds=$((kinds + 1)); ! $all || kinds=$((kinds + 1))
+    [ "$kinds" -le 1 ] || usage_error "give one scope for $provider: its workspaces / projects, its API keys, or all"
+    [ -z "$accounts" ] || { check_value "--$provider scope" "$accounts" "$GW_ID_LIST" "a comma-separated list of ids"; echo "acc:$accounts"; return; }
+    [ -z "$keys" ] || { check_value "--$provider-keys" "$keys" "$GW_ID_LIST" "a comma-separated list of ids"; echo "keys:$keys"; return; }
+    ! $all || echo "all"
+}
+
+gw_scope_json() {  # gw_scope_json <provider> <rule>
+    local provider="$1" rule="$2" accounts="workspaces"
+    [ "$provider" = "anthropic" ] || accounts="projects"
+    case "$rule" in
+        all) printf '"%s":"all"' "$provider" ;;
+        acc:*) printf '"%s":{"%s":%s}' "$provider" "$accounts" "$(json_list "${rule#acc:}")" ;;
+        keys:*) printf '"%s":{"api_keys":%s}' "$provider" "$(json_list "${rule#keys:}")" ;;
+    esac
+}
+
+gw_overlaps() {  # gw_overlaps <rule a> <rule b>: true when two scopes of one provider share a bill line
+    local a="$1" b="$2" x
+    [ "$a" = "all" ] || [ "$b" = "all" ] && return 0
+    [ "${a%%:*}" = "${b%%:*}" ] || return 1
+    local IFS=','
+    for x in ${a#*:}; do [[ ",${b#*:}," == *",$x,"* ]] && return 0; done
+    return 1
+}
+
+gw_get() { [ ! -f "$1" ] || sed -n "s/^$2=//p" "$1" | head -n 1; }  # gw_get <state file> <key>
+gw_names() { [ ! -f "$1" ] || sed -n 's/^GW_SOURCE_\([a-z0-9-]*\)=.*/\1/p' "$1"; }
+gw_drop() {  # gw_drop <state file> <name> [keep-map]: forget a source and (unless keep-map) its account-map entries
+    local tmp map_rule="^GW_MAP={\"source\":\"$2\","
+    [ "${3:-}" != keep-map ] || map_rule="^GW_SOURCE_$2="   # a pattern already dropped: every GW_MAP line stays
+    tmp="$(private_file ai-exporter-state)"
+    grep -v -e "^GW_SOURCE_$2=" -e "^GW_BUCKET_$2=" -e "^GW_PREFIX_$2=" -e "^GW_SCOPE_$2_" -e "$map_rule" "$1" > "$tmp" || true
+    cat "$tmp" > "$1"; rm -f "$tmp"
+}
+gw_bucket_used() {  # gw_bucket_used <state file> <bucket>: some source still reads that bucket
+    sed -n 's/^GW_BUCKET_[a-z0-9-]*=//p' "$1" 2>/dev/null | grep -qxF -- "$2"
+}
+
+gw_config() {  # the config's gateway part (', "gateway_sources": [...], ...'), or nothing when there are no sources
+    local file="${GW_NEXT:-$GW_STATE}" sources="" maps="" name
+    for name in $(gw_names "$file"); do sources+="${sources:+,}$(gw_get "$file" "GW_SOURCE_$name")"; done
+    [ -n "$sources" ] || return 0
+    maps="$(sed -n 's/^GW_MAP=//p' "$file" | paste -sd, -)"
+    printf ', "gateway_sources": [%s], "gateway_account_map": [%s]' "$sources" "$maps"
+}
+
+gw_grant() {  # gw_grant <bucket>: the job may read that bucket's objects
+    mutate_iam storage buckets add-iam-policy-binding "gs://$1" --member "serviceAccount:$(job_sa)" \
+        --role roles/storage.objectViewer \
+        || die "could not let the job read the bucket $1: you need permission to change its IAM policy (Storage Admin on it)"
+    log_done "the job may read gs://$1 (Storage Object Viewer)" "let the job read gs://$1 (Storage Object Viewer)"
+}
+
+gw_revoke() {  # gw_revoke <bucket>: remove that read access again
+    mutate storage buckets remove-iam-policy-binding "gs://$1" --member "serviceAccount:$(job_sa)" \
+        --role roles/storage.objectViewer > /dev/null \
+        || log_warn "could not remove the job's read access to gs://$1: remove its Storage Object Viewer binding in the console"
+}
+
+gw_prepare() {  # gateway commands: the install and its settings
+    [ -f "$PARAMS_STATE" ] || die "the settings of stack $STACK are missing ($PARAMS_STATE): run install again with the same options"
+    [ -n "$BACKFILL" ] && [ -n "$REQUESTER_MODE" ] \
+        || die "the state of stack $STACK predates gateway sources: run install again with the same options first"
+    WORKDIR="$(mktemp -d)"
+    check_gcloud
+}
+
+gw_commit() {  # gw_commit <new state file> <what was done> <what a dry run would do>: the job's new settings, saved
+    GW_NEXT="$1"
+    local env; env="$(private_file ai-exporter-env)"
+    write_env_file "$env"
+    if $DRY_RUN; then sed 's/^/  (dry run)   env /' "$env"; fi
+    log_step "updating the settings of the job $(job_name) (its code is unchanged)"
+    mutate run jobs update "$(job_name)" --region "$REGION" --env-vars-file "$(gc_path "$env")" > /dev/null \
+        || die "could not update the settings of the job $(job_name)"
+    if $DRY_RUN; then log_done "" "$3"; return 0; fi
+    (umask 077; cp "$env" "$PARAMS_STATE"; cat "$1" > "$GW_STATE")
+    log_done "$2" "$3"
+}
+
+gw_finish() {
+    if $DRY_RUN; then log_dry_run_end; return 0; fi
+    log_info "the next run reads the gateway logs; see ./setup-ai-exporter-gcp.sh status afterwards (the run log's gateway section)"
+}
+
+cmd_gateway_source() {  # add-gateway-source / set-gateway-source
+    local mode="$1"
+    load_state
+    [ -n "$GW_NAME" ] || usage_error "--name <name> is required"
+    check_value --name "$GW_NAME" '^[a-z0-9][a-z0-9-]{0,39}$' "lower-case letters, digits and '-', at most 40 characters"
+    [[ "$GW_TYPE" =~ ^(litellm|cloudpi_record)$ ]] || usage_error "--type must be litellm or cloudpi_record (got '$GW_TYPE')"
+    [ -n "$GW_BUCKET" ] || usage_error "--bucket <the bucket the gateway logs to: LiteLLM's GCS_BUCKET_NAME> is required"
+    check_value --bucket "$GW_BUCKET" '^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$' "a GCS bucket name (without gs:// or a folder: pass the folder as --prefix)"
+    [ -z "$GW_PREFIX" ] || check_value --prefix "$GW_PREFIX" '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$' "a folder like gateway-logs (no leading or trailing /)"
+    [ -z "$GW_NO_PERSON" ] || check_value --no-person-ids "$GW_NO_PERSON" "$GW_ID_LIST" "a comma-separated list of ids"
+    local ant oai
+    ant="$(gw_scope_rule anthropic "$ANT_WS" "$ANT_KEYS" "$ANT_ALL")" || exit $?
+    oai="$(gw_scope_rule openai "$OAI_PROJ" "$OAI_KEYS" "$OAI_ALL")" || exit $?
+    [ -n "$ant$oai" ] || usage_error "a scope is required: which bill lines this gateway may split (--openai-projects, --anthropic-workspaces, --*-keys or --*-all)"
+    local exists; exists="$(gw_get "$GW_STATE" "GW_SOURCE_$GW_NAME")"
+    [ "$mode" = add ] && [ -n "$exists" ] && die "a gateway source $GW_NAME already exists: use set-gateway-source to change it"
+    [ "$mode" = set ] && [ -z "$exists" ] && die "there is no gateway source $GW_NAME: use add-gateway-source"
+    gw_prepare
+    query storage buckets describe "gs://$GW_BUCKET" --format='value(name)' > /dev/null 2>&1 \
+        || die "the bucket $GW_BUCKET was not found, or $ACCOUNT may not see it"
+    local old_bucket new name other p
+    old_bucket="$(gw_get "$GW_STATE" "GW_BUCKET_$GW_NAME")"
+    new="$(private_file ai-exporter-state)"; [ ! -f "$GW_STATE" ] || cat "$GW_STATE" > "$new"
+    gw_drop "$new" "$GW_NAME" keep-map   # changing a source keeps its account map; remove-gateway-source drops it
+    for name in $(gw_names "$new"); do
+        for p in anthropic openai; do
+            local mine; [ "$p" = anthropic ] && mine="$ant" || mine="$oai"
+            other="$(gw_get "$new" "GW_SCOPE_${name}_$p")"
+            [ -z "$mine" ] || [ -z "$other" ] || ! gw_overlaps "$mine" "$other" \
+                || die "the $p scope of $GW_NAME would overlap the gateway source $name: a bill line may be split by one gateway only"
+        done
+    done
+    local scope="" json
+    [ -z "$ant" ] || scope+="$(gw_scope_json anthropic "$ant")"
+    [ -z "$oai" ] || scope+="${scope:+,}$(gw_scope_json openai "$oai")"
+    json="{\"name\":\"$GW_NAME\",\"type\":\"$GW_TYPE\",\"storage\":\"gcs\",\"bucket\":\"$GW_BUCKET\",\"prefix\":\"$GW_PREFIX\",\"scope\":{$scope}"
+    [ -z "$GW_NO_PERSON" ] || json+=",\"no_person_ids\":$(json_list "$GW_NO_PERSON")"
+    json+="}"
+    { echo "GW_SOURCE_$GW_NAME=$json"; echo "GW_BUCKET_$GW_NAME=$GW_BUCKET"; echo "GW_PREFIX_$GW_NAME=$GW_PREFIX"
+      [ -z "$ant" ] || echo "GW_SCOPE_${GW_NAME}_anthropic=$ant"
+      [ -z "$oai" ] || echo "GW_SCOPE_${GW_NAME}_openai=$oai"; } >> "$new"
+    gw_grant "$GW_BUCKET"                # first, so the first run with the new settings may already read
+    local done_word="added"; [ "$mode" = add ] || done_word="changed"
+    gw_commit "$new" "gateway source $GW_NAME $done_word" "$mode the gateway source $GW_NAME"
+    if [ -n "$old_bucket" ] && [ "$old_bucket" != "$GW_BUCKET" ] && ! gw_bucket_used "$new" "$old_bucket"; then
+        gw_revoke "$old_bucket"
+    fi
+    gw_finish
+}
+
+cmd_remove_gateway_source() {
+    load_state
+    [ -n "$GW_NAME" ] || usage_error "--name <name> is required"
+    [ -n "$(gw_get "$GW_STATE" "GW_SOURCE_$GW_NAME")" ] || die "there is no gateway source $GW_NAME (see list-gateway-sources)"
+    gw_prepare
+    local new bucket; bucket="$(gw_get "$GW_STATE" "GW_BUCKET_$GW_NAME")"
+    new="$(private_file ai-exporter-state)"; cat "$GW_STATE" > "$new"
+    gw_drop "$new" "$GW_NAME"
+    gw_commit "$new" "gateway source $GW_NAME removed (its logs are no longer read)" "remove the gateway source $GW_NAME"
+    if [ -n "$bucket" ] && ! gw_bucket_used "$new" "$bucket"; then gw_revoke "$bucket"; fi
+    gw_finish
+}
+
+cmd_add_account_map() {
+    load_state
+    [ -n "$(gw_get "$GW_STATE" "GW_SOURCE_$MAP_SOURCE")" ] || die "--source must name a gateway source (see list-gateway-sources)"
+    [[ "$MAP_PROVIDER" =~ ^(anthropic|openai)$ ]] || usage_error "--provider must be anthropic or openai"
+    [ -n "$MAP_ACCOUNT" ] || usage_error "--account <workspace or project id> is required"
+    check_value --account "$MAP_ACCOUNT" '^[A-Za-z0-9_.:-]+$' "a workspace or project id"
+    local match="" v
+    for v in "model_id:$MAP_MODEL" "api_base:$MAP_API" "key_alias:$MAP_KEY_ALIAS"; do
+        [ -n "${v#*:}" ] || continue
+        check_value "--${v%%:*}" "${v#*:}" '^[A-Za-z0-9_.:/=-]+$' "a LiteLLM deployment id, endpoint or key alias"
+        match+="${match:+,}\"${v%%:*}\":\"$(json_escape "${v#*:}")\""
+    done
+    [ -n "$match" ] || usage_error "give what to match: --model-id, --api-base and/or --key-alias"
+    gw_prepare
+    local new; new="$(private_file ai-exporter-state)"; cat "$GW_STATE" > "$new"
+    echo "GW_MAP={\"source\":\"$MAP_SOURCE\",\"provider\":\"$MAP_PROVIDER\",\"account\":\"$MAP_ACCOUNT\",\"match\":{$match}}" >> "$new"
+    gw_commit "$new" "account map entry added for $MAP_SOURCE" "add an account map entry for $MAP_SOURCE"
+    gw_finish
+}
+
+cmd_list_gateway_sources() {
+    load_state
+    local name any=false prefix
+    for name in $(gw_names "$GW_STATE"); do
+        any=true; prefix="$(gw_get "$GW_STATE" "GW_PREFIX_$name")"
+        echo "$name: $(gw_get "$GW_STATE" "GW_SOURCE_$name" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p') logs at gs://$(gw_get "$GW_STATE" "GW_BUCKET_$name")/${prefix:+$prefix/}"
+        echo "    $(gw_get "$GW_STATE" "GW_SOURCE_$name")"
+    done
+    $any || { echo "no gateway sources (add one with add-gateway-source)"; return 0; }
+    sed -n 's/^GW_MAP=/    account map: /p' "$GW_STATE"
+}
+
+gw_revoke_all() {  # uninstall: remove the job's read access to every log bucket before its service account goes
+    [ -f "$GW_STATE" ] || return 0
+    local bucket
+    for bucket in $(sed -n 's/^GW_BUCKET_[a-z0-9-]*=//p' "$GW_STATE" | sort -u); do gw_revoke "$bucket"; done
 }
 
 # -- commands --------------------------------------------------------------------------------------------------------
@@ -500,6 +728,7 @@ cmd_uninstall() {
         [ "$answer" = "yes" ] || die "not deleted"
     fi
     log_step "deleting stack $STACK"
+    gw_revoke_all
     mutate scheduler jobs delete "$(scheduler_job)" --location "$REGION" > /dev/null 2>&1 || true
     mutate run jobs delete "$(job_name)" --region "$REGION" > /dev/null 2>&1 || true
     if $DRY_RUN; then
@@ -525,7 +754,7 @@ cmd_uninstall() {
     mutate iam service-accounts delete "$(job_sa)" > /dev/null 2>&1 || true
     mutate iam service-accounts delete "$(scheduler_sa)" > /dev/null 2>&1 || true
     log_info "the job's images in Artifact Registry (repository cloud-run-source-deploy) are kept; delete them there if no longer needed"
-    $DRY_RUN || rm -f "$STATE_FILE" "$PARAMS_STATE"
+    $DRY_RUN || rm -f "$STATE_FILE" "$PARAMS_STATE" "$GW_STATE"
 }
 
 main() {
@@ -534,8 +763,7 @@ main() {
     case "$cmd" in
         -h|--help|help) usage; exit 0 ;;
         install|upgrade|set-key|run-now|status|uninstall) ;;
-        add-gateway-source|set-gateway-source|remove-gateway-source|add-account-map|list-gateway-sources)
-            die "gateway sources are not available on GCP yet: they come in a later release (spec 147 Task 26a)" ;;
+        add-gateway-source|set-gateway-source|remove-gateway-source|add-account-map|list-gateway-sources) ;;
         "") usage; exit 2 ;;
         *) usage_error "unknown command '$cmd'" ;;
     esac
@@ -555,6 +783,23 @@ main() {
             --output-prefix) need_value "$@"; OUTPUT_PREFIX="$2"; shift 2 ;;
             --cloudpi-service-account) need_value "$@"; CLOUDPI_SA="$2"; shift 2 ;;
             --expect-sha256) need_value "$@"; EXPECT_SHA="$2"; shift 2 ;;
+            --name) need_value "$@"; GW_NAME="$2"; shift 2 ;;
+            --type) need_value "$@"; GW_TYPE="$2"; shift 2 ;;
+            --bucket) need_value "$@"; GW_BUCKET="$2"; shift 2 ;;
+            --prefix) [ $# -ge 2 ] || usage_error "--prefix needs a value"; GW_PREFIX="$2"; shift 2 ;;
+            --no-person-ids) need_value "$@"; GW_NO_PERSON="$2"; shift 2 ;;
+            --anthropic-workspaces) need_value "$@"; ANT_WS="$2"; shift 2 ;;
+            --anthropic-keys) need_value "$@"; ANT_KEYS="$2"; shift 2 ;;
+            --anthropic-all) ANT_ALL=true; shift ;;
+            --openai-projects) need_value "$@"; OAI_PROJ="$2"; shift 2 ;;
+            --openai-keys) need_value "$@"; OAI_KEYS="$2"; shift 2 ;;
+            --openai-all) OAI_ALL=true; shift ;;
+            --source) need_value "$@"; MAP_SOURCE="$2"; shift 2 ;;
+            --provider) need_value "$@"; MAP_PROVIDER="$2"; shift 2 ;;
+            --account) need_value "$@"; MAP_ACCOUNT="$2"; shift 2 ;;
+            --model-id) need_value "$@"; MAP_MODEL="$2"; shift 2 ;;
+            --api-base) need_value "$@"; MAP_API="$2"; shift 2 ;;
+            --key-alias) need_value "$@"; MAP_KEY_ALIAS="$2"; shift 2 ;;
             --dry-run) DRY_RUN=true; shift ;;
             --yes) ASSUME_YES=true; shift ;;
             --delete-data) DELETE_DATA=true; shift ;;
@@ -567,7 +812,7 @@ main() {
     check_value --stack "$STACK" '^[a-z][a-z0-9-]{0,22}[a-z0-9]$' "lowercase letters, digits and '-', at most 24 characters"
     [ -z "$EXPECT_SHA" ] || check_value --expect-sha256 "$EXPECT_SHA" '^[0-9a-f]{64}$' "a SHA-256 (64 lowercase hex characters)"
     local base="${AI_EXPORTER_STATE_DIR:-$SCRIPT_DIR}/.cloudpi-ai-exporter-gcp.$STACK"
-    STATE_FILE="$base.state"; PARAMS_STATE="$base.params.state"
+    STATE_FILE="$base.state"; PARAMS_STATE="$base.params.state"; GW_STATE="$base.gateway.state"
     case "$cmd" in
         install) cmd_install ;;
         upgrade) cmd_upgrade ;;
@@ -575,6 +820,11 @@ main() {
         run-now) cmd_run_now ;;
         status) cmd_status ;;
         uninstall) cmd_uninstall ;;
+        add-gateway-source) cmd_gateway_source add ;;
+        set-gateway-source) cmd_gateway_source set ;;
+        remove-gateway-source) cmd_remove_gateway_source ;;
+        add-account-map) cmd_add_account_map ;;
+        list-gateway-sources) cmd_list_gateway_sources ;;
     esac
 }
 
