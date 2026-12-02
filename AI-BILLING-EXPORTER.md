@@ -119,7 +119,7 @@ litellm_settings:
 
 - Keep the logs at least **38 days** (an S3 lifecycle rule): providers revise last month until the 7th.
 - **Turn on batched upload** (`s3_batch_file_upload: true`). Without it LiteLLM writes every call as its own file,
-  and a run reads about 10,000 calls (see Volume below).
+  and a run reads about 100,000 calls (see Volume below).
 - Hour folders and team or key folders are read too.
 - Set `LITELLM_LOCAL_MODEL_COST_MAP=True` on the gateway so it does not fetch a price list at start; the exporter
   uses the bill's prices, never the gateway's.
@@ -157,7 +157,7 @@ logs and keeps the cost from the bill.
 | LiteLLM writes | One run reads |
 |---|---|
 | Batches, many calls per file (S3 with `s3_batch_file_upload: true`; GCS by default) | about **300,000 calls a day** |
-| One file per call (S3 without batched upload; Azure always) | about **10,000 calls**: up to 32 files are read at once, but each file is still one request |
+| One file per call (S3 without batched upload; Azure always) | about **100,000 calls** (measured: 3,042 files in 12 s, 32 read at once); each file is still one request |
 
 A bigger volume, or a gateway's first month, is read over several runs: until then those days show as not covered
 (`catching_up` in the run log), and the cost is never lost or counted twice.
