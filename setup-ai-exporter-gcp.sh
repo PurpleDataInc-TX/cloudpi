@@ -17,7 +17,8 @@
 # The release's GCP package (ai-exporter-gcp-<version>.tar.gz: a Dockerfile, the exporter and its pinned versions) is
 # downloaded into ./ai-exporter/<tag>, checked against the SHA-256 in the release manifest (pin it with
 # --expect-sha256 obtained from CloudPi through another channel), and built by Cloud Build in your project
-# (`gcloud run jobs deploy --source`): no image of ours is pulled from a registry.
+# as the stack's own build service account (`gcloud builds submit`, into Artifact Registry repository
+# cloud-run-source-deploy), then deployed as the Cloud Run job: no image of ours is pulled from a registry.
 # Admin keys go to Secret Manager only through private temporary files: never on a command line, never in a log,
 # never in the state file. They are read from a hidden prompt (or ANTHROPIC_ADMIN_KEY / OPENAI_ADMIN_KEY).
 # Each stack has its own state files (.cloudpi-ai-exporter-gcp.<stack>.state, .params.state and .gateway.state: ids and
@@ -174,6 +175,8 @@ secret_id() { local v="SECRET_IDS_$1"; echo "${!v}"; }
 job_name() { echo "$STACK"; }
 job_sa() { echo "${STACK}-job@${PROJECT}.iam.gserviceaccount.com"; }
 scheduler_sa() { echo "${STACK}-sched@${PROJECT}.iam.gserviceaccount.com"; }
+build_sa() { echo "${STACK}-build@${PROJECT}.iam.gserviceaccount.com"; }
+AR_REPO="cloud-run-source-deploy"   # the repository `gcloud run deploy --source` uses too
 scheduler_job() { echo "${STACK}-daily"; }
 
 # -- release ---------------------------------------------------------------------------------------------------------
@@ -257,14 +260,36 @@ write_env_file() {  # write_env_file <file>: the job's environment (no secrets: 
     } > "$file"
 }
 
+ensure_build_access() {  # the image is built as the stack's own service account, never a project default one
+    # (hardened projects delete or disable those; then `run jobs deploy --source` cannot build at all)
+    ensure_service_account "${STACK}-build" "AI billing exporter: builds the job's image"
+    mutate_iam projects add-iam-policy-binding "$PROJECT" --member "serviceAccount:$(build_sa)" \
+        --role roles/cloudbuild.builds.builder --condition=None \
+        || die "could not give $(build_sa) the Cloud Build builder role"
+    if ! query artifacts repositories describe "$AR_REPO" --location "$REGION" --format='value(name)' > /dev/null 2>&1; then
+        mutate artifacts repositories create "$AR_REPO" --repository-format docker --location "$REGION" \
+            --description "Cloud Run images" > /dev/null || die "could not create the Artifact Registry repository $AR_REPO in $REGION"
+        log_done "Artifact Registry repository $AR_REPO created in $REGION" "create the Artifact Registry repository $AR_REPO in $REGION"
+    fi
+}
+
 deploy_job() {  # deploy_job <env file>: build the package with Cloud Build and create or update the Cloud Run job
-    local env="$1" src
+    local env="$1" src image
     src="$(unpack_source)"
-    log_step "building and deploying the Cloud Run job $(job_name) in $REGION (Cloud Build, a few minutes)"
-    mutate run jobs deploy "$(job_name)" --source "$(gc_path "$src")" --region "$REGION" \
+    image="$REGION-docker.pkg.dev/$PROJECT/$AR_REPO/$(job_name):${SOURCE_SHA:0:12}"
+    ensure_build_access
+    log_step "building the job's image with Cloud Build as $(build_sa) (a few minutes)"
+    # --billing-project: Cloud Build is otherwise charged to the signed-in account's own project, which for a service
+    # account of another project need not have Cloud Build at all (live test 2026-12-02)
+    mutate builds submit "$(gc_path "$src")" --tag "$image" --region "$REGION" --billing-project "$PROJECT" \
+        --service-account "projects/$PROJECT/serviceAccounts/$(build_sa)" \
+        --default-buckets-behavior regional-user-owned-bucket > /dev/null \
+        || die "the image build failed: see Cloud Build's history in project $PROJECT (region $REGION). The build runs as $(build_sa) with roles/cloudbuild.builds.builder"
+    log_step "deploying the Cloud Run job $(job_name) in $REGION"
+    mutate run jobs deploy "$(job_name)" --image "$image" --region "$REGION" \
         --service-account "$(job_sa)" --env-vars-file "$(gc_path "$env")" \
         --tasks 1 --max-retries 0 --task-timeout 4h --memory 2Gi --cpu 1 \
-        || die "the job deploy failed: see Cloud Build's history in project $PROJECT. In newer projects the build runs as the Compute Engine default service account (<project-number>-compute@developer.gserviceaccount.com), which then needs roles/cloudbuild.builds.builder: grant it and run the same command again"
+        || die "the job deploy failed: see the job $(job_name) in Cloud Run (region $REGION, project $PROJECT)"
 }
 
 store_key() {  # store_key <provider> <key>: a new secret version, through a private temporary file
@@ -292,10 +317,12 @@ ensure_secret() {  # ensure_secret <provider>: the secret, readable by the job's
 
 ensure_bucket() {
     if query storage buckets describe "gs://$OUTPUT_BUCKET" --format='value(name)' > /dev/null 2>&1; then
-        [ -f "$STATE_FILE" ] || die "the bucket $OUTPUT_BUCKET already exists (kept from an earlier install?): pass --output-bucket <another name>, or delete it first (its FOCUS files go with it). Nothing was deployed"
+        # ours when this stack is installed, or when an install of this stack created it and then failed (its label)
+        local owner; owner="$(query storage buckets describe "gs://$OUTPUT_BUCKET" --format='value(labels.managed-by)' 2>/dev/null || true)"
+        [ -f "$STATE_FILE" ] || [ "$owner" = "$STACK" ] || die "the bucket $OUTPUT_BUCKET already exists (kept from an earlier install?): pass --output-bucket <another name>, or delete it first (its FOCUS files go with it). Nothing was deployed"
         log_info "bucket $OUTPUT_BUCKET exists"
     else
-        mutate storage buckets create "gs://$OUTPUT_BUCKET" --location "$REGION" --uniform-bucket-level-access \
+        mutate storage buckets create "gs://$OUTPUT_BUCKET" --location "$REGION" --labels "managed-by=$STACK" --uniform-bucket-level-access \
             --public-access-prevention > /dev/null || die "could not create the bucket $OUTPUT_BUCKET"
         log_done "bucket $OUTPUT_BUCKET created (private, uniform access)" "create the bucket $OUTPUT_BUCKET (private, uniform access)"
     fi
@@ -760,6 +787,9 @@ cmd_uninstall() {
     fi
     mutate iam service-accounts delete "$(job_sa)" > /dev/null 2>&1 || true
     mutate iam service-accounts delete "$(scheduler_sa)" > /dev/null 2>&1 || true
+    mutate projects remove-iam-policy-binding "$PROJECT" --member "serviceAccount:$(build_sa)" \
+        --role roles/cloudbuild.builds.builder --condition=None > /dev/null 2>&1 || true
+    mutate iam service-accounts delete "$(build_sa)" > /dev/null 2>&1 || true
     log_info "the job's images in Artifact Registry (repository cloud-run-source-deploy) are kept; delete them there if no longer needed"
     $DRY_RUN || rm -f "$STATE_FILE" "$PARAMS_STATE" "$GW_STATE"
 }

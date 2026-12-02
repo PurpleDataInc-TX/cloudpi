@@ -9,6 +9,7 @@ SCRIPT="$HERE/../../setup-ai-exporter-gcp.sh"
 ANT_KEY="sk-ant-admin01-test-only-not-a-real-key"
 OAI_KEY="sk-admin-test-only-not-a-real-key"
 BUCKET="cloudpi-ai-exporter-focus-acme-billing"
+BUILD_SA="cloudpi-ai-exporter-build@acme-billing.iam.gserviceaccount.com"
 JOB_SA="cloudpi-ai-exporter-job@acme-billing.iam.gserviceaccount.com"
 SCHED_SA="cloudpi-ai-exporter-sched@acme-billing.iam.gserviceaccount.com"
 PASS=0 FAIL=0 FAILED=()
@@ -145,7 +146,7 @@ t_install_creates_everything_stores_keys_and_deploys_the_job() {
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
   expect "APIs enabled" log_has "services enable run.googleapis.com cloudbuild.googleapis.com" &&
   expect "job service account" [ -f "$D/sa-$JOB_SA" ] && expect "scheduler service account" [ -f "$D/sa-$SCHED_SA" ] &&
-  expect "private bucket" log_has "storage buckets create gs://$BUCKET --location us-central1 --uniform-bucket-level-access --public-access-prevention" &&
+  expect "private bucket" log_has "storage buckets create gs://$BUCKET --location us-central1 --labels managed-by=cloudpi-ai-exporter --uniform-bucket-level-access --public-access-prevention" &&
   expect "run logs expire" grep -q '"age": 90, "matchesPrefix": \["ai-billing/_runs/"\]' "$D/lifecycle.json" &&
   expect "job writes the bucket" grep -qF "serviceAccount:$JOB_SA roles/storage.objectAdmin" "$D/bucket-iam" &&
   expect "cloudpi only reads it" grep -qF "serviceAccount:cloudpi-reader@cloudpi-prod.iam.gserviceaccount.com roles/storage.objectViewer" "$D/bucket-iam" &&
@@ -154,7 +155,13 @@ t_install_creates_everything_stores_keys_and_deploys_the_job() {
   expect "anthropic key stored" [ "$(cat "$D/value-anthropic-admin-key")" = "$ANT_KEY" ] &&
   expect "openai key stored" [ "$(cat "$D/value-openai-admin-key")" = "$OAI_KEY" ] &&
   expect "deployed from the release source" grep -qx "Dockerfile" "$D/deployed-source" &&
-  expect "job settings" log_has "run jobs deploy cloudpi-ai-exporter --source" && log_has "--service-account $JOB_SA" &&
+  expect "built as the stack's own build account" log_has "builds submit" && log_has "--service-account projects/acme-billing/serviceAccounts/$BUILD_SA" &&
+  expect "charged to the install's project" log_has "--region us-central1 --billing-project acme-billing" &&
+  expect "which may only build" grep -qxF "serviceAccount:$BUILD_SA roles/cloudbuild.builds.builder" "$D/project-iam" &&
+  expect "image repository created" log_has "artifacts repositories create cloud-run-source-deploy --repository-format docker --location us-central1" &&
+  expect "the job runs the built image" [ "$(cat "$D/deployed-image")" = "$(cat "$D/built-image")" ] &&
+  grep -q "^us-central1-docker.pkg.dev/acme-billing/cloud-run-source-deploy/cloudpi-ai-exporter:" "$D/built-image" &&
+  expect "job settings" log_has "run jobs deploy cloudpi-ai-exporter --image" && log_has "--service-account $JOB_SA" &&
   log_has "--max-retries 0 --task-timeout 4h" &&
   expect "config for the job" env_has '"org_id": "44"' && env_has '"backfill_months": 3' &&
   env_has '"secret_name": "anthropic-admin-key"' && env_has "OUTPUT_BUCKET: '$BUCKET'" && env_has "GCP_PROJECT: 'acme-billing'" &&
@@ -283,8 +290,27 @@ t_a_refused_monitoring_call_shows_googles_answer_and_never_the_token() {
 t_a_failed_deploy_names_the_build_account_and_its_role() {
   touch "$D/deploy-fails"
   install_ok
-  expect "fails" [ "$CODE" -ne 0 ] && expect "names the account" grep -q "compute@developer.gserviceaccount.com" <<< "$OUT" &&
-  expect "names the role" grep -q "roles/cloudbuild.builds.builder" <<< "$OUT"
+  expect "fails" [ "$CODE" -ne 0 ] && expect "names the account" grep -qF "$BUILD_SA" <<< "$OUT" &&
+  expect "names the role" grep -q "roles/cloudbuild.builds.builder" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "run jobs deploy"
+}
+
+t_a_failed_install_can_be_run_again() {   # live test 2026-12-02: the bucket was made, the build failed
+  touch "$D/deploy-fails"; install_ok
+  expect "first install failed" [ "$CODE" -ne 0 ] && expect "its bucket exists" [ -f "$D/bucket-$BUCKET" ] &&
+  rm -f "$D/deploy-fails" && install_ok
+  expect "the same install again works ($OUT)" [ "$CODE" -eq 0 ] && expect "bucket not created twice" [ "$(grep -c "storage buckets create gs://$BUCKET" "$FAKE_GCLOUD_LOG")" -eq 1 ]
+}
+
+t_a_project_without_default_service_accounts_still_builds() {   # live test 2026-12-02
+  install_ok
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "no --source deploy" ! log_has "run jobs deploy cloudpi-ai-exporter --source" &&
+  expect "no default account named" ! grep -q "compute@developer.gserviceaccount.com" "$FAKE_GCLOUD_LOG"
+}
+
+t_a_second_install_reuses_the_image_repository() {
+  install_ok; : > "$FAKE_GCLOUD_LOG"; install_ok
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "not created again" ! log_has "artifacts repositories create"
 }
 
 # ---- day to day ----
@@ -352,7 +378,8 @@ t_uninstall_keeps_the_focus_files_readable() {
   expect "schedule gone" [ ! -f "$D/schedule" ] && expect "job gone" [ ! -f "$D/job" ] &&
   expect "secrets gone" [ ! -f "$D/secret-openai-admin-key" ] && [ ! -f "$D/secret-anthropic-admin-key" ] &&
   expect "alert and channel deleted" grep -q "DELETE alertPolicies/222" "$D/monitoring.log" && grep -q "DELETE notificationChannels/111" "$D/monitoring.log" &&
-  expect "service accounts gone" [ ! -f "$D/sa-$JOB_SA" ] && [ ! -f "$D/sa-$SCHED_SA" ] &&
+  expect "service accounts gone" [ ! -f "$D/sa-$JOB_SA" ] && [ ! -f "$D/sa-$SCHED_SA" ] && [ ! -f "$D/sa-$BUILD_SA" ] &&
+  expect "build role removed" log_has "projects remove-iam-policy-binding acme-billing --member serviceAccount:$BUILD_SA --role roles/cloudbuild.builds.builder" &&
   expect "bucket kept" [ -f "$D/bucket-$BUCKET" ] && expect "says kept" grep -q "are kept, readable as before by CloudPi" <<< "$OUT" &&
   expect "state removed" [ ! -f "$STATE" ] && [ ! -f "$PARAMS" ]
 }
