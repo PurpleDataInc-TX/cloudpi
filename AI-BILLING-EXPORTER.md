@@ -114,10 +114,13 @@ litellm_settings:
     s3_bucket_name: acme-litellm-logs
     s3_region_name: us-east-1
     s3_path: gateway-logs            # the folder: give the same value to --prefix below
+    s3_batch_file_upload: true       # required for volume: many calls per file (see Volume below)
 ```
 
 - Keep the logs at least **38 days** (an S3 lifecycle rule): providers revise last month until the 7th.
-- Batched uploads, hour folders and team or key folders are all read.
+- **Turn on batched upload** (`s3_batch_file_upload: true`). Without it LiteLLM writes every call as its own file,
+  and a run reads about 10,000 calls (see Volume below).
+- Hour folders and team or key folders are read too.
 - Set `LITELLM_LOCAL_MODEL_COST_MAP=True` on the gateway so it does not fetch a price list at start; the exporter
   uses the bill's prices, never the gateway's.
 - Who a call belongs to comes from the call itself. Put the employee id in the request's `user`, give keys a team,
@@ -149,9 +152,15 @@ lines are written unsplit in that run, and the month's next run splits them agai
 or cache pricing as billed), so it does not add up to the invoice. The exporter uses only the token counts from the
 logs and keeps the cost from the bill.
 
-**Volume.** About 300,000 calls a day per gateway are read in one daily run. A bigger volume, or a gateway's first
-month, is read over several runs: until then those days show as not covered (`catching_up` in the run log), and the
-cost is never lost or counted twice.
+**Volume.** What one daily run reads per gateway depends on how LiteLLM writes its logs:
+
+| LiteLLM writes | One run reads |
+|---|---|
+| Batches, many calls per file (S3 with `s3_batch_file_upload: true`; GCS by default) | about **300,000 calls a day** |
+| One file per call (S3 without batched upload; Azure always) | about **10,000 calls**: up to 32 files are read at once, but each file is still one request |
+
+A bigger volume, or a gateway's first month, is read over several runs: until then those days show as not covered
+(`catching_up` in the run log), and the cost is never lost or counted twice.
 
 ## Day to day
 
