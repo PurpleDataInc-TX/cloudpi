@@ -216,6 +216,13 @@ unpack_source() {  # the package into a fresh folder of $WORKDIR; prints it
 check_gcloud() {
     need_tool gcloud
     ACCOUNT="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null | head -n 1)"
+    if [ -z "$ACCOUNT" ]; then
+        # signed in without a stored credential (an access token file, workload identity federation): the configured
+        # account counts when gcloud can get a token for it (the token itself is never shown)
+        ACCOUNT="$(gcloud config get-value account 2>/dev/null || true)"
+        [ "$ACCOUNT" != "(unset)" ] || ACCOUNT=""
+        if [ -n "$ACCOUNT" ] && ! gcloud auth print-access-token > /dev/null 2>&1; then ACCOUNT=""; fi
+    fi
     [ -n "$ACCOUNT" ] || die "gcloud is not signed in (run: gcloud auth login)"
     [ -n "$PROJECT" ] || PROJECT="$(gcloud config get-value project 2>/dev/null || true)"
     if [ -z "$PROJECT" ] || [ "$PROJECT" = "(unset)" ]; then

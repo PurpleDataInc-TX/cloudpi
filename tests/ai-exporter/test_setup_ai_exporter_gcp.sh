@@ -93,6 +93,13 @@ t_signed_out_gcloud_refused() {
   expect "refused" [ "$CODE" -ne 0 ] && expect "says gcloud auth login" grep -q "gcloud auth login" <<< "$OUT"
 }
 
+t_a_token_sign_in_without_a_stored_credential_is_accepted() {   # an access token file, workload identity
+  touch "$D/token-only"; install_ok
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "names the configured account" grep -q "working as ci-deployer@acme-billing.iam.gserviceaccount.com" <<< "$OUT" &&
+  expect "the token is never shown" ! grep -q "ya29" <<< "$OUT"
+}
+
 t_no_project_is_a_clear_error() {
   touch "$D/no-project"; install_ok
   expect "refused" [ "$CODE" -eq 2 ] && expect "names --project" grep -q -- "--project <id>" <<< "$OUT"

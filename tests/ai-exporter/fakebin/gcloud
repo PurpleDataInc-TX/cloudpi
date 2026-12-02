@@ -15,8 +15,9 @@ case "$args" in
       echo $(( $(cat "$D/iam-not-yet") - 1 )) > "$D/iam-not-yet"
       echo "ERROR: (gcloud) INVALID_ARGUMENT: Service account $(arg_after --member "$@") does not exist." >&2; exit 1
     fi ;;&
-  "auth list"*) [ -f "$D/signed-out" ] || echo "installer@acme.example" ;;
-  "auth print-access-token"*) echo "ya29.fake-token-not-real" ;;
+  "auth list"*) [ -f "$D/signed-out" ] || [ -f "$D/token-only" ] || echo "installer@acme.example" ;;
+  "auth print-access-token"*) [ -f "$D/signed-out" ] && exit 1; echo "ya29.fake-token-not-real" ;;
+  "config get-value account"*) [ -f "$D/token-only" ] && echo "ci-deployer@acme-billing.iam.gserviceaccount.com" || echo "(unset)" ;;
   "config get-value project"*) [ -f "$D/no-project" ] && echo "(unset)" || echo "acme-billing" ;;
   "projects describe"*) [ -f "$D/no-access" ] && { echo "ERROR: (gcloud.projects.describe) PERMISSION_DENIED" >&2; exit 1; }; echo "acme-billing" ;;
   "services enable"*) [ -f "$D/no-billing" ] && { echo "ERROR: FAILED_PRECONDITION: Billing account not found" >&2; exit 1; }; : ;;
