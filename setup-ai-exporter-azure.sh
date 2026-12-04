@@ -6,8 +6,8 @@
 # Anthropic (Claude) and OpenAI cost and usage every day, converts it to FOCUS 1.5 and writes it to a new private
 # storage account. The same exporter and the same commands as setup-ai-exporter.sh on AWS. See AI-BILLING-EXPORTER.md.
 #
-#   ./setup-ai-exporter-azure.sh install --release ai-exporter-1.0.0 --org-id 44 --location eastus
-#   ./setup-ai-exporter-azure.sh upgrade ai-exporter-1.1.0
+#   ./setup-ai-exporter-azure.sh install --release ai-exporter-0.4.0 --org-id 44 --location eastus
+#   ./setup-ai-exporter-azure.sh upgrade ai-exporter-0.4.1
 #   ./setup-ai-exporter-azure.sh set-key openai        # store a new admin key (key rotation)
 #   ./setup-ai-exporter-azure.sh run-now               # start today's run now
 #   ./setup-ai-exporter-azure.sh status
@@ -100,7 +100,7 @@ Gateway sources (split each bill line per team / user by LLM-gateway logs; see A
   These redeploy the installed release's template with the new gateway settings, and keep the other settings.
 
 Install options
-  --release <tag>              REQUIRED. GitHub Release of cloudpi to install, for example ai-exporter-1.0.0
+  --release <tag>              REQUIRED. GitHub Release of cloudpi to install, for example ai-exporter-0.4.0
   --org-id <id>                REQUIRED. Your CloudPi organization id
   --location <region>          REQUIRED for a new resource group. Azure region, for example eastus; it must offer
                                Flex Consumption (az functionapp list-flexconsumption-locations)
@@ -170,7 +170,7 @@ version_at_least() {  # version_at_least <have> <want>: dotted numbers
 # Downloads release <tag> into $WORK_ROOT/<tag> and checks the Azure package and template against the manifest.
 fetch_release() {
     local tag="$1" base dir manifest zip_file template_file got want
-    [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "release '$tag' is not a valid tag (for example ai-exporter-1.0.0)"
+    [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "release '$tag' is not a valid tag (for example ai-exporter-0.4.0)"
     base="$RELEASE_BASE/$tag"; dir="$WORK_ROOT/$tag"
     mkdir -p "$dir"
     log_info "downloading release $tag from $base"

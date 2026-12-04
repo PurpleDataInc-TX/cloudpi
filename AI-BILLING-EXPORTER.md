@@ -25,7 +25,8 @@ CloudPi's AWS account id and an external id. Install with them, then give CloudP
 and read role) on the same screen.
 
 ```bash
-./setup-ai-exporter.sh install --release ai-exporter-1.0.0 --org-id <org id from CloudPi>   --cloudpi-account-id <CloudPi account id> --cloudpi-external-id <external id from CloudPi>
+./setup-ai-exporter.sh install --release ai-exporter-0.4.0 --org-id <org id from CloudPi> \
+    --cloudpi-account-id <CloudPi account id> --cloudpi-external-id <external id from CloudPi>
 ```
 
 The script:
@@ -76,7 +77,8 @@ fires. Two runs never write the same month at once.
 next month (a late credit, for example), refresh that month once by hand:
 
 ```bash
-aws lambda invoke --function-name cloudpi-ai-exporter-exporter --cli-binary-format raw-in-base64-out     --payload '{"mode": "task", "run_id": "fix-2026-10", "provider": "openai", "month": "2026-10", "reason": "retry"}' out.json
+aws lambda invoke --function-name cloudpi-ai-exporter-exporter --cli-binary-format raw-in-base64-out \
+    --payload '{"mode": "task", "run_id": "fix-2026-10", "provider": "openai", "month": "2026-10", "reason": "retry"}' out.json
 ```
 
 **A month that has data is never replaced by an empty answer, or by one whose total is less than half.** The old
@@ -201,24 +203,31 @@ proxy) is another bill and is never split:
     --openai-projects proj_9xY --anthropic-all
 ```
 
-Connection names and metadata field names may use letters, digits, `_`, `.`, `:` and `-` (rename a connection
-that has spaces). Optional: `--agent-key <field>` when the agent's metadata field isn't called `agent`, and `--slice-keys owner,env` to
-keep only some metadata fields (by default every field of the key is kept). If one Langfuse connection is one
-OpenAI project, say so with `add-account-map --source langfuse-prod --provider openai --account proj_9xY
---connection openai-acme` (the connection must be one of the source's, under the same provider). To change a
-source between `langfuse` and another type, remove it and add it again: account-map entries match on each type's
-own fields.
+Connection names and metadata field names may use letters, digits, `_`, `.`, `:` and `-` (rename a connection that
+has spaces). Optional:
+
+- `--agent-key <field>` when the agent's metadata field isn't called `agent`;
+- `--slice-keys owner,env` to keep only some of the key's metadata fields (by default all of them are kept);
+- if one Langfuse connection is one OpenAI project (or Anthropic workspace), say so:
+  `add-account-map --source langfuse-prod --provider openai --account proj_9xY --connection openai-acme` (the
+  connection must be one of the source's, under the same provider).
+
+To change a source between `langfuse` and another type, remove it and add it again: account-map entries match on each
+type's own fields.
 
 **What you get:** the same rows as for LiteLLM, with the slice made of the key's fields, for example
 `AllocatedResourceId` = `agent=code-review-bot;env=prod;key_alias=code-review-bot;owner=dev`, plus `end_user` when the
 app sent a caller. In hashed mode the people (`user`, `end_user`, `owner`) and the key name are hashed; the agent and
 environment stay readable.
 
-**How it is read:** only windows whose manifest exists (Langfuse writes it last), each data file once. A window across
-midnight or a weekly window feeds every day it spans, each call going to its own day; a late or re-exported window
-re-totals its days, and a call repeated in another window of the same day counts once. Every day's result is one totals file in the exporter's own
-bucket, tokens only. An export that isn't JSON lines stops this source with a message ("set the export's file type to
-JSONL"), and its bill lines are written unsplit until it is fixed.
+**How it is read:**
+
+- Only windows whose manifest exists are read (Langfuse writes the manifest last), each data file once.
+- A window across midnight, or a weekly window, feeds every day it spans; each call goes to its own UTC day.
+- A late or re-exported window re-totals its days; a call repeated in another window of the same day counts once.
+- Each day ends as one totals file in the exporter's own bucket (tokens only; no call-level record is kept).
+- An export that isn't JSON lines stops this source with "set the export's file type to JSONL"; its bill lines are
+  written unsplit until it is fixed.
 
 ### Any other gateway: the CloudPi usage record
 
@@ -262,12 +271,25 @@ buffer.append(json.dumps(record))      # write the buffer to <prefix>/<UTC date>
 For OpenAI, `non_cache_input_tokens` = `prompt_tokens` − `prompt_tokens_details.cached_tokens`,
 `cache_read_input_tokens` = `cached_tokens`, `output_tokens` = `completion_tokens` (reasoning included).
 
-**Check your files before going live** with the exporter's own parser (prints what would be used and what is
-refused, and why; never the records themselves):
+**Check your files before going live** with the exporter's own parser. It prints how many records would be used and
+how many are refused, with the reason and the file and line of each (never the records themselves). It runs anywhere
+with Python 3.12: the exporter's package is in the release's GCP file (`ai-exporter-gcp-<version>.tar.gz`):
+
+```bash
+tar -xzf ai-exporter-gcp-0.4.0.tar.gz cloudpi_deploy_ai-0.4.0-py3-none-any.whl
+python -m venv check-env                  # on Windows use check-env\Scripts\ instead of check-env/bin/
+check-env/bin/pip install cloudpi_deploy_ai-0.4.0-py3-none-any.whl
+check-env/bin/python -m ai_billing_exporter.gateway.kinds.cloudpi_record.check ./sample-day-folder
+```
 
 ```
-python -m ai_billing_exporter.gateway.kinds.cloudpi_record.check ./sample-day-folder
+1 file(s): 1 record(s) would be used, 1 refused
+  refused content_present: 1   e.g. sample-day-folder/2026-12-03/part-0001.jsonl:2
+  anthropic output: 16 tokens
+  anthropic uncached_input: 18 tokens
 ```
+
+It ends with 0 when every record is accepted, 1 when some are refused, 2 when nothing could be read.
 
 ## Day to day
 
@@ -277,7 +299,7 @@ python -m ai_billing_exporter.gateway.kinds.cloudpi_record.check ./sample-day-fo
 | Run now instead of waiting | `./setup-ai-exporter.sh run-now` |
 | New admin key (rotation) | `./setup-ai-exporter.sh set-key anthropic` (or `openai`) |
 | Gateway sources | `add-gateway-source`, `set-gateway-source`, `remove-gateway-source --name <name>`, `add-account-map`, `list-gateway-sources` (all take `--dry-run`) |
-| Move to a new release | `./setup-ai-exporter.sh upgrade ai-exporter-1.1.0` (settings and keys stay) |
+| Move to a new release | `./setup-ai-exporter.sh upgrade ai-exporter-0.4.1` (settings and keys stay) |
 | Remove | `./setup-ai-exporter.sh uninstall` (add `--delete-data` to also delete the bucket and all its billing files; it refuses a bucket with versioning turned on, since old versions would remain) |
 
 ## Install on Azure
@@ -298,7 +320,8 @@ Administrator) on the resource group, because the template gives the function, y
 must offer Flex Consumption: `az functionapp list-flexconsumption-locations` lists them.
 
 ```bash
-./setup-ai-exporter-azure.sh install --release ai-exporter-1.0.0 --org-id 44 --location eastus     --cloudpi-principal-id <object id of CloudPi's service principal>
+./setup-ai-exporter-azure.sh install --release ai-exporter-0.4.0 --org-id 44 --location eastus \
+    --cloudpi-principal-id <object id of CloudPi's service principal>
 ```
 
 | Option | Meaning |
@@ -359,7 +382,8 @@ in your project, built by Cloud Build from the release's source package (no imag
 (the install enables the Cloud Run, Cloud Build, Artifact Registry, Scheduler, Secret Manager and Monitoring APIs).
 
 ```bash
-./setup-ai-exporter-gcp.sh install --release ai-exporter-1.0.0 --org-id 44 --region us-central1     --cloudpi-service-account <CloudPi's reader service account e-mail>
+./setup-ai-exporter-gcp.sh install --release ai-exporter-0.4.0 --org-id 44 --region us-central1 \
+    --cloudpi-service-account <CloudPi's reader service account e-mail>
 ```
 
 | Option | Meaning |
@@ -402,9 +426,9 @@ id>` and `--connection` (see [Langfuse AI Gateway](#langfuse-ai-gateway)).
 
 | You see | Do this |
 |---|---|
-| `credentials rejected for anthropic` / `openai` in a run log | The admin key was revoked or is not an Admin key: `set-key <provider>` |
+| `anthropic: credentials rejected (HTTP 401)` (or `openai: ...`) in a run log | The admin key was revoked or is not an Admin key: `set-key <provider>` |
 | `has no value yet; run setup-ai-exporter.sh` | The key was never stored: `set-key <provider>` |
-| `HTTP 429 ... after 5 retries` | The provider was busy; the month is retried tomorrow automatically |
+| `HTTP 429 on ... after ... retries` | The provider was busy; the month is retried tomorrow automatically |
 | `rows add up to ..., the cost endpoint says ...` | The provider's figures did not reconcile; nothing was written. It is retried tomorrow; if it repeats, contact CloudPi support with the run log |
 | `unmatched_rows` above 0 in a run log | Some cost could not be tied to a user or key; it is still in the file (as a project or workspace row) |
 | `the Lambda zip is damaged` during install | The download was corrupted: run the install again |
@@ -415,6 +439,7 @@ id>` and `--connection` (see [Langfuse AI Gateway](#langfuse-ai-gateway)).
 | `no --alarm-email` warning during install | Failed runs raise a CloudWatch alarm that tells nobody: pass `--alarm-email <address>` |
 | `the Azure CLI is version ...; 2.64.0 or newer is needed` | Update the Azure CLI: `az upgrade` |
 | `waiting for the Key Vault permission to take effect` (Azure) | Normal on a new install: the new role reaches Key Vault within a few minutes |
-| `the job deploy failed: see Cloud Build's history` (GCP) | In newer projects the build runs as the Compute Engine default service account (`<project-number>-compute@developer.gserviceaccount.com`): grant it `roles/cloudbuild.builds.builder` and run the same command again. Billing must be on |
+| `the build account's new role is not active yet ... trying again` (GCP) | Normal on a new install: Google applies a new role within a few minutes, and the installer waits for it |
+| `the image build failed: see Cloud Build's history` (GCP) | The job's image is built by the stack's own account `<stack>-build@<project>.iam.gserviceaccount.com` with `roles/cloudbuild.builds.builder`. Cloud Build's own error is printed above the message; check billing is on and that no organization policy blocks Cloud Build, then run the same command again (a failed install can be run again) |
 | `waiting for the new service account to reach IAM` (GCP) | Normal right after a new install: IAM takes up to a minute to see a new service account |
 | `Cloud Monitoring answered: ...` during a GCP install | Google's reason for refusing the alert, usually an API still being enabled: run the install again in a minute |

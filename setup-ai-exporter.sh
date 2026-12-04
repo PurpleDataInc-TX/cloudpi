@@ -5,8 +5,8 @@
 # Installs the AI billing exporter in YOUR AWS account: one Lambda that collects Anthropic (Claude) and OpenAI cost and
 # usage every day, converts it to FOCUS 1.5 and writes it to a new private S3 bucket. See AI-BILLING-EXPORTER.md.
 #
-#   ./setup-ai-exporter.sh install --release ai-exporter-1.0.0 --org-id 44
-#   ./setup-ai-exporter.sh upgrade ai-exporter-1.1.0
+#   ./setup-ai-exporter.sh install --release ai-exporter-0.4.0 --org-id 44
+#   ./setup-ai-exporter.sh upgrade ai-exporter-0.4.1
 #   ./setup-ai-exporter.sh set-key openai        # store a new admin key (key rotation)
 #   ./setup-ai-exporter.sh run-now               # start today's run now
 #   ./setup-ai-exporter.sh status
@@ -72,7 +72,7 @@ Commands
   uninstall          delete the stack; the bucket with the FOCUS files is kept unless --delete-data
 
 Install options
-  --release <tag>              REQUIRED. GitHub Release of cloudpi to install, for example ai-exporter-1.0.0
+  --release <tag>              REQUIRED. GitHub Release of cloudpi to install, for example ai-exporter-0.4.0
   --org-id <id>                REQUIRED. Your CloudPi organization id
   --providers <list>           anthropic,openai (default), anthropic or openai
   --region <region>            AWS region (default: AWS_REGION or the AWS CLI's region)
@@ -157,7 +157,7 @@ aws_path() {  # a path the AWS CLI can open: on Windows (Git Bash) the CLI is a 
 # Downloads release <tag> into $WORK_ROOT/<tag> and checks the zip and the template against the manifest's SHA-256s.
 fetch_release() {
     local tag="$1" base dir manifest zip_file template_file got want
-    [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "release '$tag' is not a valid tag (for example ai-exporter-1.0.0)"
+    [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "release '$tag' is not a valid tag (for example ai-exporter-0.4.0)"
     base="$RELEASE_BASE/$tag"; dir="$WORK_ROOT/$tag"
     mkdir -p "$dir"
     log_info "downloading release $tag from $base"
