@@ -33,8 +33,9 @@ case "$args" in
   "storage ls "*) printf '%s\n' "$RUNS/20261122T060012Z-3f9a1c2e/anthropic-2026-11.json" "$RUNS/20261122T060012Z-3f9a1c2e/openai-2026-11.json" ;;
   "storage cat "*"anthropic"*) echo '{"status": "failed", "provider": "anthropic", "month": "2026-11"}' ;;
   "storage cat "*) echo '{"status": "ok", "provider": "openai", "month": "2026-11"}' ;;
-  "secrets describe"*) [ -f "$D/secret-$3" ] || exit 1; echo "projects/acme-billing/secrets/$3" ;;
-  "secrets create"*) touch "$D/secret-$3" ;;
+  "secrets describe"*) [ -f "$D/secret-$3" ] || exit 1
+    case "$args" in *labels.managed-by*) cat "$D/secret-$3" ;; *) echo "projects/acme-billing/secrets/$3" ;; esac ;;
+  "secrets create"*) arg_after --labels "$@" | sed 's/^managed-by=//' > "$D/secret-$3" ;;
   "secrets add-iam-policy-binding"*) echo "$3 $(arg_after --member "$@") $(arg_after --role "$@")" >> "$D/secret-iam" ;;
   "secrets versions add"*)
     [ -f "$D/secret-broken" ] && { echo "ERROR: (gcloud.secrets.versions.add) NOT_FOUND" >&2; exit 1; }

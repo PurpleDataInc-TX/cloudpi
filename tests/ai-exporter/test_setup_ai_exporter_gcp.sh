@@ -147,15 +147,15 @@ t_install_creates_everything_stores_keys_and_deploys_the_job() {
   expect "run logs expire" grep -q '"age": 90, "matchesPrefix": \["ai-billing/_runs/"\]' "$D/lifecycle.json" &&
   expect "job writes the bucket" grep -qF "serviceAccount:$JOB_SA roles/storage.objectAdmin" "$D/bucket-iam" &&
   expect "cloudpi only reads it" grep -qF "serviceAccount:cloudpi-reader@cloudpi-prod.iam.gserviceaccount.com roles/storage.objectViewer" "$D/bucket-iam" &&
-  expect "secrets readable by the job only" grep -qF "anthropic-admin-key serviceAccount:$JOB_SA roles/secretmanager.secretAccessor" "$D/secret-iam" &&
-  grep -qF "openai-admin-key serviceAccount:$JOB_SA roles/secretmanager.secretAccessor" "$D/secret-iam" &&
-  expect "anthropic key stored" [ "$(cat "$D/value-anthropic-admin-key")" = "$ANT_KEY" ] &&
-  expect "openai key stored" [ "$(cat "$D/value-openai-admin-key")" = "$OAI_KEY" ] &&
+  expect "secrets readable by the job only" grep -qF "cloudpi-ai-exporter-anthropic-admin-key serviceAccount:$JOB_SA roles/secretmanager.secretAccessor" "$D/secret-iam" &&
+  grep -qF "cloudpi-ai-exporter-openai-admin-key serviceAccount:$JOB_SA roles/secretmanager.secretAccessor" "$D/secret-iam" &&
+  expect "anthropic key stored" [ "$(cat "$D/value-cloudpi-ai-exporter-anthropic-admin-key")" = "$ANT_KEY" ] &&
+  expect "openai key stored" [ "$(cat "$D/value-cloudpi-ai-exporter-openai-admin-key")" = "$OAI_KEY" ] &&
   expect "deployed from the release source" grep -qx "Dockerfile" "$D/deployed-source" &&
   expect "job settings" log_has "run jobs deploy cloudpi-ai-exporter --source" && log_has "--service-account $JOB_SA" &&
   log_has "--max-retries 0 --task-timeout 4h" &&
   expect "config for the job" env_has '"org_id": "44"' && env_has '"backfill_months": 3' &&
-  env_has '"secret_name": "anthropic-admin-key"' && env_has "OUTPUT_BUCKET: '$BUCKET'" && env_has "GCP_PROJECT: 'acme-billing'" &&
+  env_has '"secret_name": "cloudpi-ai-exporter-anthropic-admin-key"' && env_has "OUTPUT_BUCKET: '$BUCKET'" && env_has "GCP_PROJECT: 'acme-billing'" &&
   expect "keys stored before the job is deployed" [ "$(grep -n 'secrets versions add' "$FAKE_GCLOUD_LOG" | tail -1 | cut -d: -f1)" -lt "$(grep -n 'run jobs deploy' "$FAKE_GCLOUD_LOG" | cut -d: -f1)" ] &&
   expect "scheduler may start the job" grep -qF "serviceAccount:$SCHED_SA roles/run.invoker" "$D/job-iam" &&
   expect "daily schedule" grep -qF -- "--schedule 0 6 * * * --time-zone UTC --uri https://run.googleapis.com/v2/projects/acme-billing/locations/us-central1/jobs/cloudpi-ai-exporter:run" "$D/schedule" &&
@@ -195,7 +195,7 @@ t_one_provider_only() {
   install_ok --providers openai --requester-mode hashed
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
   expect "anthropic off" env_has '"anthropic": {"enabled": false, "secret_name": ""}' && env_has '"requester_mode": "hashed"' &&
-  expect "no anthropic secret" [ ! -f "$D/secret-anthropic-admin-key" ] && [ -f "$D/value-openai-admin-key" ]
+  expect "no anthropic secret" [ ! -f "$D/secret-cloudpi-ai-exporter-anthropic-admin-key" ] && [ -f "$D/value-cloudpi-ai-exporter-openai-admin-key" ]
 }
 
 t_a_bucket_kept_from_an_earlier_install_is_reported_before_deploying() {
@@ -291,8 +291,8 @@ t_set_key_adds_a_new_version_of_only_that_secret() {
   install_ok; rm -f "$D"/value-*; : > "$FAKE_GCLOUD_LOG"
   OPENAI_ADMIN_KEY="sk-admin-rotated-test-only" run set-key openai
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
-  expect "rotated" [ "$(cat "$D/value-openai-admin-key")" = "sk-admin-rotated-test-only" ] &&
-  expect "anthropic untouched" [ ! -f "$D/value-anthropic-admin-key" ] && expect "no redeploy" ! log_has "run jobs deploy"
+  expect "rotated" [ "$(cat "$D/value-cloudpi-ai-exporter-openai-admin-key")" = "sk-admin-rotated-test-only" ] &&
+  expect "anthropic untouched" [ ! -f "$D/value-cloudpi-ai-exporter-anthropic-admin-key" ] && expect "no redeploy" ! log_has "run jobs deploy"
 }
 
 t_run_now_executes_the_job_without_arguments() {
@@ -348,7 +348,7 @@ t_uninstall_keeps_the_focus_files_readable() {
   run uninstall --yes
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
   expect "schedule gone" [ ! -f "$D/schedule" ] && expect "job gone" [ ! -f "$D/job" ] &&
-  expect "secrets gone" [ ! -f "$D/secret-openai-admin-key" ] && [ ! -f "$D/secret-anthropic-admin-key" ] &&
+  expect "secrets gone" [ ! -f "$D/secret-cloudpi-ai-exporter-openai-admin-key" ] && [ ! -f "$D/secret-cloudpi-ai-exporter-anthropic-admin-key" ] &&
   expect "alert and channel deleted" grep -q "DELETE alertPolicies/222" "$D/monitoring.log" && grep -q "DELETE notificationChannels/111" "$D/monitoring.log" &&
   expect "service accounts gone" [ ! -f "$D/sa-$JOB_SA" ] && [ ! -f "$D/sa-$SCHED_SA" ] &&
   expect "bucket kept" [ -f "$D/bucket-$BUCKET" ] && expect "says kept" grep -q "are kept, readable as before by CloudPi" <<< "$OUT" &&
@@ -370,6 +370,34 @@ t_uninstall_dry_run_deletes_nothing() {
 }
 
 # ---- runner ----
+# ---------- review 2026-12-04: each stack's own secrets ----------
+
+t_two_stacks_in_one_project_keep_their_own_keys() {
+  install_ok && run install --release ai-exporter-1.0.0 --org-id 45 --region us-central1 --stack second
+  expect "second install ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "its own secrets" [ -f "$D/secret-second-anthropic-admin-key" ] && [ -f "$D/secret-second-openai-admin-key" ] &&
+  expect "the first stack's keys untouched" [ "$(cat "$D/value-cloudpi-ai-exporter-anthropic-admin-key")" = "$ANT_KEY" ] &&
+  run uninstall --stack second --yes
+  expect "uninstalled ($OUT)" [ "$CODE" -eq 0 ] && expect "its secrets gone" [ ! -f "$D/secret-second-openai-admin-key" ] &&
+  expect "the first stack's secrets kept" [ -f "$D/secret-cloudpi-ai-exporter-openai-admin-key" ]
+}
+
+t_a_secret_of_that_name_not_made_by_this_install_is_refused() {
+  echo "someone-else" > "$D/secret-cloudpi-ai-exporter-anthropic-admin-key"
+  install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says whose" grep -q "is not this install's" <<< "$OUT" &&
+  expect "not overwritten" [ ! -f "$D/value-cloudpi-ai-exporter-anthropic-admin-key" ]
+}
+
+t_an_install_from_before_keeps_its_shared_secret_names() {
+  install_ok && sed -i '/^SECRET_/d' "$STATE"        # a state written before per-stack names
+  echo "cloudpi-ai-exporter" > "$D/secret-anthropic-admin-key"; echo "cloudpi-ai-exporter" > "$D/secret-openai-admin-key"
+  export OPENAI_ADMIN_KEY="sk-admin-rotated-test-only"
+  run set-key openai
+  expect "rotated in the old secret ($OUT)" [ "$(cat "$D/value-openai-admin-key")" = "sk-admin-rotated-test-only" ] &&
+  expect "not in a new one" [ "$(cat "$D/value-cloudpi-ai-exporter-openai-admin-key")" != "sk-admin-rotated-test-only" ]
+}
+
 TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
 for t in $TESTS; do
   if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi
