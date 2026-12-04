@@ -44,6 +44,10 @@ case "$args" in
     src="$(arg_after --data-file "$@")"; cp "$src" "$D/value-$4"; echo "$src" > "$D/last-key-path" ;;
   "secrets delete"*) rm -f "$D/secret-$3" ;;
   "builds submit"*)
+    if [ -s "$D/build-denied" ]; then   # a new build account whose role is not active yet: refused N more times
+      n="$(cat "$D/build-denied")"; [ "$n" -gt 1 ] && echo $((n - 1)) > "$D/build-denied" || : > "$D/build-denied"
+      echo "ERROR: (gcloud.builds.submit) INVALID_ARGUMENT: could not resolve source: googleapi: Error 403: x-build@p.iam.gserviceaccount.com does not have storage.objects.get access to the Google Cloud Storage object." >&2; exit 1
+    fi
     [ -f "$D/deploy-fails" ] && { echo "ERROR: (gcloud.builds.submit) build failed; check build logs for details" >&2; exit 1; }
     ls -A "$3" > "$D/deployed-source"; arg_after --tag "$@" > "$D/built-image" ;;
   "artifacts repositories describe"*) [ -f "$D/repo" ] || exit 1; echo "cloud-run-source-deploy" ;;

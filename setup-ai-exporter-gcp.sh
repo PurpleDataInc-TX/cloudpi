@@ -30,6 +30,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK_ROOT="${AI_EXPORTER_DIR:-$SCRIPT_DIR/ai-exporter}"
 STATE_FILE="" PARAMS_STATE=""   # one pair per stack, set in main once --stack is known
 RELEASE_BASE="${AI_EXPORTER_RELEASE_BASE:-https://github.com/PurpleDataInc-TX/cloudpi/releases/download}"
+BUILD_RETRY_WAIT="${AI_EXPORTER_BUILD_RETRY_WAIT:-30}"   # seconds between builds refused while a new role applies
 MONITORING_API="${AI_EXPORTER_MONITORING_API:-https://monitoring.googleapis.com/v3}"
 IAM_RETRIES="${AI_EXPORTER_IAM_RETRIES:-12}" IAM_RETRY_SECONDS="${AI_EXPORTER_IAM_RETRY_SECONDS:-10}"
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
@@ -288,10 +289,24 @@ deploy_job() {  # deploy_job <env file>: build the package with Cloud Build and 
     log_step "building the job's image with Cloud Build as $(build_sa) (a few minutes)"
     # --billing-project: Cloud Build is otherwise charged to the signed-in account's own project, which for a service
     # account of another project need not have Cloud Build at all (live test 2026-12-02)
-    mutate builds submit "$(gc_path "$src")" --tag "$image" --region "$REGION" --billing-project "$PROJECT" \
-        --service-account "projects/$PROJECT/serviceAccounts/$(build_sa)" \
-        --default-buckets-behavior regional-user-owned-bucket > /dev/null \
-        || die "the image build failed: see Cloud Build's history in project $PROJECT (region $REGION). The build runs as $(build_sa) with roles/cloudbuild.builds.builder"
+    # A build account created moments ago may not have its role yet: Google applies a new role within a few minutes
+    # (live test 2026-12-04: three fresh installs refused "does not have storage.objects.get" on the build source).
+    # Only that refusal is retried; any other failure stops at once.
+    local attempt out
+    for attempt in 1 2 3 4 5 6 7 8; do
+        if out="$(mutate builds submit "$(gc_path "$src")" --tag "$image" --region "$REGION" --billing-project "$PROJECT" \
+            --service-account "projects/$PROJECT/serviceAccounts/$(build_sa)" \
+            --default-buckets-behavior regional-user-owned-bucket 2>&1 > /dev/null)"; then
+            break
+        fi
+        if [[ "$out" == *"does not have storage.objects.get"* || "$out" == *"PERMISSION_DENIED"* ]] && [ "$attempt" -lt 8 ]; then
+            log_info "the build account's new role is not active yet (Google applies new roles within a few minutes); trying again in ${BUILD_RETRY_WAIT}s"
+            sleep "$BUILD_RETRY_WAIT"
+            continue
+        fi
+        printf '%s\n' "$out" >&2
+        die "the image build failed: see Cloud Build's history in project $PROJECT (region $REGION). The build runs as $(build_sa) with roles/cloudbuild.builds.builder"
+    done
     log_step "deploying the Cloud Run job $(job_name) in $REGION"
     mutate run jobs deploy "$(job_name)" --image "$image" --region "$REGION" \
         --service-account "$(job_sa)" --env-vars-file "$(gc_path "$env")" \

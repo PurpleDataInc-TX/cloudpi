@@ -35,7 +35,7 @@ make_release() {  # make_release <tag> <version> [gcp: yes|no|no-dockerfile]
 
 setup_env() {
   T="$(mktemp -d)"
-  export FAKE_GCLOUD_LOG="$T/gcloud.log" FAKE_GCLOUD_DIR="$T/gcloud" FAKE_RELEASE_DIR="$T/releases"
+  export FAKE_GCLOUD_LOG="$T/gcloud.log" FAKE_GCLOUD_DIR="$T/gcloud" FAKE_RELEASE_DIR="$T/releases" AI_EXPORTER_BUILD_RETRY_WAIT=0
   export FAKE_AWS_LOG="$T/curl.log"   # the shared fake curl logs its calls there
   export AI_EXPORTER_RELEASE_BASE="https://example.invalid/releases/download" AI_EXPORTER_DIR="$T/work"
   export AI_EXPORTER_MONITORING_API="https://monitoring.example.invalid/v3"
@@ -582,6 +582,20 @@ t_a_langfuse_account_map_names_one_of_its_connections() {
   expect "unknown connection refused" [ "$CODE" -ne 0 ] && expect "says so" grep -q "not one of" <<< "$OUT" &&
   run add-account-map --source langfuse-prod --provider anthropic --account wrkspc_1 --connection openai-acme
   expect "wrong provider refused" [ "$CODE" -ne 0 ]
+}
+
+t_a_new_build_accounts_role_delay_is_waited_out() {  # live test 2026-12-04
+  echo 2 > "$D/build-denied"
+  install_ok
+  expect "installed after the role applied ($OUT)" [ "$CODE" -eq 0 ] && expect "built" [ -f "$D/built-image" ] &&
+  expect "says it waits" grep -q "not active yet" <<< "$OUT"
+}
+
+t_a_build_refused_for_good_stops_with_the_reason() {
+  echo 50 > "$D/build-denied"
+  install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "shows Cloud Build's error" grep -q "storage.objects.get" <<< "$OUT" &&
+  expect "says the build failed" grep -q "the image build failed" <<< "$OUT" && expect "no job" [ ! -f "$D/job" ]
 }
 
 TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
