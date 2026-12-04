@@ -589,6 +589,16 @@ cmd_list_gateway_sources() {
 }
 
 # -- commands --------------------------------------------------------------------------------------------------------
+# A new stack creates its FOCUS bucket, and the bucket is kept when a stack is deleted (DeletionPolicy Retain): a
+# reinstall under the same name would fail deep inside CloudFormation. Say so before anything is deployed.
+check_kept_bucket() {
+    [ -z "$(stack_output OutputBucketName)" ] || return 0      # this stack already owns its bucket
+    local bucket="${OUTPUT_BUCKET_NAME:-cloudpi-ai-focus-$ACCOUNT-$REGION}"
+    if query aws s3api head-bucket --bucket "$bucket" --region "$REGION" > /dev/null 2>&1; then
+        die "the bucket $bucket already exists (kept from an earlier install?): pass --output-bucket <another name>, or delete it first (its FOCUS files go with it). Nothing was deployed"
+    fi
+}
+
 cmd_install() {
     [ -n "$RELEASE" ] || usage_error "--release <tag> is required"
     [ -n "$ORG_ID" ] || usage_error "--org-id <id> is required"
@@ -603,6 +613,9 @@ cmd_install() {
         [ "$saved_region" = "$REGION" ] || die "the stack $STACK is already installed in region $saved_region: use --stack <another name> for a second install in $REGION"
     fi
     need_tool aws; need_tool curl
+    if [ -z "$ALARM_EMAIL" ]; then
+        log_warn "no --alarm-email: a failed run raises the CloudWatch alarm, but nobody is told. Add --alarm-email <address>, or watch the stack's CloudWatch alarm yourself"
+    fi
     # Ask for the keys first, so a missing key stops the install before anything is created.
     if provider_on anthropic; then ANTHROPIC_KEY="$(read_key anthropic)"; fi
     if provider_on openai; then OPENAI_KEY="$(read_key openai)"; fi
@@ -620,6 +633,7 @@ cmd_install() {
     [ -z "$OUTPUT_BUCKET_NAME" ] || params+=("OutputBucketName=$OUTPUT_BUCKET_NAME")
     [ -z "$ALARM_EMAIL" ] || params+=("AlarmEmail=$ALARM_EMAIL")
     [ -z "$CLOUDPI_ACCOUNT" ] || params+=("CloudPiAccountId=$CLOUDPI_ACCOUNT" "CloudPiExternalId=$CLOUDPI_EXTERNAL_ID")
+    check_kept_bucket
     deploy_stack "${params[@]}"
     [ -z "$ANTHROPIC_KEY" ] || store_key anthropic "$ANTHROPIC_KEY"
     [ -z "$OPENAI_KEY" ] || store_key openai "$OPENAI_KEY"

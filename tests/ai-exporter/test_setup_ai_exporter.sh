@@ -480,6 +480,29 @@ t_a_langfuse_account_map_names_one_of_its_connections() {
   expect "wrong provider refused" [ "$CODE" -ne 0 ]
 }
 
+t_a_bucket_kept_from_an_earlier_install_is_reported_before_deploying() {
+  touch "$FAKE_AWS_DIR/bucket-cloudpi-ai-focus-123456789012-us-east-1"      # the stack was deleted, its bucket kept
+  rm -f "$FAKE_AWS_DIR/stack"
+  install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says why" grep -q "already exists (kept from an earlier install?)" <<< "$OUT" &&
+  expect "names the way out" grep -q -- "--output-bucket <another name>" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "cloudformation deploy"
+}
+
+t_reinstalling_the_same_stack_keeps_using_its_own_bucket() {
+  install_ok; : > "$FAKE_AWS_LOG"
+  touch "$FAKE_AWS_DIR/bucket-cloudpi-ai-focus-123456789012-us-east-1"      # the stack's own bucket
+  install_ok
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "deployed" log_has "cloudformation deploy"
+}
+
+t_no_alarm_email_is_a_clear_warning() {
+  install_ok
+  expect "exit 0" [ "$CODE" -eq 0 ] && expect "warns" grep -q "no --alarm-email: a failed run raises the CloudWatch alarm, but nobody is told" <<< "$OUT" &&
+  install_ok --alarm-email ops@example.com
+  expect "no warning with an address" ! grep -q "nobody is told" <<< "$OUT"
+}
+
 TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
 for t in $TESTS; do
   if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi
