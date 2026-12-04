@@ -67,17 +67,29 @@ own `--stack` name).
 ## How a run works
 
 Once a day the Lambda works out which months to collect: the current month; the previous month too until the 7th
-(providers still revise it); any month that failed in the last 3 months; and the backfill months once. It then
-collects them **one after another** (all of Anthropic's, then all of OpenAI's). If one fails, the others still run;
-the failed month is retried the next day and the alarm fires.
+(providers still revise it); any month that failed in the last 3 months (or anywhere in the backfill period); and the
+backfill months, until each of them has a result. It then collects them **one after another** (all of Anthropic's,
+then all of OpenAI's). If one fails, the others still run; the failed month is retried the next day and the alarm
+fires. Two runs never write the same month at once.
+
+**Corrections after the 7th are not picked up on their own.** If a provider revises a month after the 7th of the
+next month (a late credit, for example), refresh that month once by hand:
+
+```bash
+aws lambda invoke --function-name cloudpi-ai-exporter-exporter --cli-binary-format raw-in-base64-out     --payload '{"mode": "task", "run_id": "fix-2026-10", "provider": "openai", "month": "2026-10", "reason": "retry"}' out.json
+```
+
+**A month that has data is never replaced by an empty answer, or by one whose total is less than half.** The old
+files stay, the run fails and the month is retried. If the smaller month is right (a big refund, say), run it as above
+with `"allow_smaller": true` in the payload. A negative amount is written as `ChargeCategory` `Credit`.
 
 ## What is written where
 
 ```
 s3://cloudpi-ai-focus-<account>-<region>/ai-billing/
   org=<id>/source=ai_focus/provider=anthropic/year=2026/month=11/
-      part-00000.parquet     all FOCUS 1.5 rows of the month
-      manifest.json          written last: if it exists, the month is complete
+      part-<assemblyId>.parquet  all FOCUS 1.5 rows of the month (a new name each time the month is rewritten)
+      manifest.json              written last: it names the month's one parquet file; read the month through it
   org=<id>/source=ai_focus/provider=openai/...
   _state/<provider>/months/<YYYY-MM>.json    each month's result
   _runs/<run id>/<provider>-<YYYY-MM>.json   what each run did (kept 90 days)
@@ -244,6 +256,11 @@ Gateway sources (cost per team and user) are not available on GCP yet.
 | `rows add up to ..., the cost endpoint says ...` | The provider's figures did not reconcile; nothing was written. It is retried tomorrow; if it repeats, contact CloudPi support with the run log |
 | `unmatched_rows` above 0 in a run log | Some cost could not be tied to a user or key; it is still in the file (as a project or workspace row) |
 | `the Lambda zip is damaged` during install | The download was corrupted: run the install again |
+| `the provider returned no data for <month>, which has N rows` (or `less than half`) | The provider answered with an empty or much smaller month, so the old files were kept. It is retried tomorrow; if the smaller month is right, run it once with `"allow_smaller": true` (see "How a run works") |
+| `another run (...) has been writing <provider> <month>` | Two runs overlapped (the schedule and a manual run); the second one left the month to the first. Nothing to do |
+| `the log read hit its hard time limit` | A gateway's logs are too many files to read in one run; the month was still exported. Batch the logs (`s3_batch_file_upload`) |
+| `the bucket ... already exists (kept from an earlier install?)` during install | A deleted stack keeps its bucket: pass `--output-bucket <another name>`, or delete the old bucket first |
+| `no --alarm-email` warning during install | Failed runs raise a CloudWatch alarm that tells nobody: pass `--alarm-email <address>` |
 | `the Azure CLI is version ...; 2.64.0 or newer is needed` | Update the Azure CLI: `az upgrade` |
 | `waiting for the Key Vault permission to take effect` (Azure) | Normal on a new install: the new role reaches Key Vault within a few minutes |
 | `the job deploy failed: see Cloud Build's history` (GCP) | In newer projects the build runs as the Compute Engine default service account (`<project-number>-compute@developer.gserviceaccount.com`): grant it `roles/cloudbuild.builds.builder` and run the same command again. Billing must be on |
