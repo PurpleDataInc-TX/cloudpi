@@ -189,10 +189,13 @@ proxy) is another bill and is never split:
     --openai-projects proj_9xY --anthropic-all
 ```
 
-Optional: `--agent-key <field>` when the agent's metadata field isn't called `agent`, and `--slice-keys owner,env` to
+Connection names and metadata field names may use letters, digits, `_`, `.`, `:` and `-` (rename a connection
+that has spaces). Optional: `--agent-key <field>` when the agent's metadata field isn't called `agent`, and `--slice-keys owner,env` to
 keep only some metadata fields (by default every field of the key is kept). If one Langfuse connection is one
 OpenAI project, say so with `add-account-map --source langfuse-prod --provider openai --account proj_9xY
---connection openai-acme`.
+--connection openai-acme` (the connection must be one of the source's, under the same provider). To change a
+source between `langfuse` and another type, remove it and add it again: account-map entries match on each type's
+own fields.
 
 **What you get:** the same rows as for LiteLLM, with the slice made of the key's fields, for example
 `AllocatedResourceId` = `agent=code-review-bot;env=prod;key_alias=code-review-bot;owner=dev`, plus `end_user` when the
@@ -201,7 +204,7 @@ environment stay readable.
 
 **How it is read:** only windows whose manifest exists (Langfuse writes it last), each data file once. A window across
 midnight or a weekly window feeds every day it spans, each call going to its own day; a late or re-exported window
-re-totals its days, and a call in two windows counts once. Every day's result is one totals file in the exporter's own
+re-totals its days, and a call repeated in another window of the same day counts once. Every day's result is one totals file in the exporter's own
 bucket, tokens only. An export that isn't JSON lines stops this source with a message ("set the export's file type to
 JSONL"), and its bill lines are written unsplit until it is fixed.
 

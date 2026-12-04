@@ -460,8 +460,9 @@ json_list() {  # json_list a,b,c -> ["a","b","c"]
 GW_CONN_NAME='^[A-Za-z0-9_.:-]{1,128}$'
 gw_langfuse_json() {  # gw_langfuse_json: a langfuse source's own block, from --connection, --agent-key, --slice-keys
     [ -n "$GW_CONNECTIONS" ] || usage_error "--connection <LLM connection name>=openai|anthropic is required for --type langfuse: every Langfuse connection that bills directly to OpenAI or Anthropic (repeat it for each)"
-    local conns="" seen="," item name provider IFS=','
-    for item in $GW_CONNECTIONS; do
+    local conns="" seen="," item name provider items
+    IFS=',' read -r -a items <<< "$GW_CONNECTIONS"
+    for item in "${items[@]}"; do
         name="${item%=*}"; provider="${item##*=}"
         [[ "$item" == *=* && "$provider" =~ ^(openai|anthropic)$ ]] \
             || usage_error "--connection must be <connection name>=openai or <connection name>=anthropic (got '$item')"
@@ -594,6 +595,13 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
     local exists; exists="$(gw_get "$GW_STATE" "GW_SOURCE_$GW_NAME")"
     [ "$mode" = add ] && [ -n "$exists" ] && die "a gateway source $GW_NAME already exists: use set-gateway-source to change it"
     [ "$mode" = set ] && [ -z "$exists" ] && die "there is no gateway source $GW_NAME: use add-gateway-source"
+    if [ "$mode" = set ]; then   # an account map matches on its kind's own fields: keep the kind while it has one
+        local old_type; old_type="$(printf '%s' "$exists" | sed -n 's/^{"name":"[^"]*","type":"\([^"]*\)".*/\1/p')"
+        if [ "$old_type" != "$GW_TYPE" ] && { [ "$old_type" = langfuse ] || [ "$GW_TYPE" = langfuse ]; } \
+            && grep -q "^GW_MAP={\"source\":\"$GW_NAME\"," "$GW_STATE"; then
+            die "$GW_NAME has account-map entries for a $old_type source: to make it a $GW_TYPE source, remove it (remove-gateway-source) and add it again"
+        fi
+    fi
     gw_prepare
     query storage buckets describe "gs://$GW_BUCKET" --format='value(name)' > /dev/null 2>&1 \
         || die "the bucket $GW_BUCKET was not found, or $ACCOUNT may not see it"
@@ -653,6 +661,8 @@ cmd_add_account_map() {
         [ -z "$MAP_MODEL$MAP_API$MAP_KEY_ALIAS" ] || usage_error "$MAP_SOURCE is a langfuse source: match its calls with --connection <LLM connection name>"
         [ -n "$GW_CONNECTIONS" ] || usage_error "give what to match: --connection <LLM connection name> ($MAP_SOURCE is a langfuse source)"
         check_value --connection "$GW_CONNECTIONS" "$GW_CONN_NAME" "one Langfuse LLM connection name"
+        gw_get "$GW_STATE" "GW_SOURCE_$MAP_SOURCE" | grep -qF "\"$GW_CONNECTIONS\":\"$MAP_PROVIDER\"" \
+            || usage_error "--connection $GW_CONNECTIONS is not one of $MAP_SOURCE's connections billing to $MAP_PROVIDER (see list-gateway-sources)"
         match="\"connection\":\"$GW_CONNECTIONS\""
     else
         [ -z "$GW_CONNECTIONS" ] || usage_error "--connection is for a langfuse source: match $MAP_SOURCE's calls with --model-id, --api-base and/or --key-alias"

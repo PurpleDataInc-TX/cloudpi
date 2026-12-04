@@ -464,6 +464,22 @@ t_langfuse_account_map_matches_on_the_connection() {
   expect "connection refused for litellm" [ "$CODE" -ne 0 ]
 }
 
+t_a_source_with_an_account_map_keeps_its_type() {
+  install_ok && add_gw --openai-projects proj_a
+  run add-account-map --source litellm-prod --provider openai --account proj_a --model-id openai-proj-a
+  expect "map added ($OUT)" [ "$CODE" -eq 0 ] &&
+  run set-gateway-source --name litellm-prod --type langfuse --bucket acme-litellm-logs --prefix gateway-logs --connection openai-acme=openai --openai-projects proj_a
+  expect "type change refused" [ "$CODE" -ne 0 ] && expect "says remove and add" grep -q "remove it" <<< "$OUT"
+}
+
+t_a_langfuse_account_map_names_one_of_its_connections() {
+  install_ok && add_lf --connection openai-acme=openai
+  run add-account-map --source langfuse-prod --provider openai --account proj_9xY --connection openai-other
+  expect "unknown connection refused" [ "$CODE" -ne 0 ] && expect "says so" grep -q "not one of" <<< "$OUT" &&
+  run add-account-map --source langfuse-prod --provider anthropic --account wrkspc_1 --connection openai-acme
+  expect "wrong provider refused" [ "$CODE" -ne 0 ]
+}
+
 TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
 for t in $TESTS; do
   if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi
