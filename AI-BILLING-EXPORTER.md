@@ -162,6 +162,98 @@ logs and keeps the cost from the bill.
 A bigger volume, or a gateway's first month, is read over several runs: until then those days show as not covered
 (`catching_up` in the run log), and the cost is never lost or counted twice.
 
+### Langfuse AI Gateway
+
+The exporter reads Langfuse's **Blob Storage export** (Langfuse v4.88 or later, AI Gateway on) and splits each bill
+line by **agent**, owner, environment, key and caller.
+
+**1. Set up Langfuse** (in your Langfuse; the exporter only reads the export):
+
+| Setting | Value |
+|---|---|
+| AI Gateway ingestion mode | **usage**: tokens and metadata only, no prompt or answer text |
+| Gateway keys | **one key per agent**, with metadata set by an admin, for example `agent=code-review-bot`, `owner=dev`, `env=prod`. The agent comes **only** from this metadata: an app can't claim another agent. |
+| Caller (optional) | the app sends `langfuse-user-id: <person>` on each call. A person's own key is shown as its owner's name, never their e-mail. |
+| LLM connections | one per provider key, for example `openai-acme`, `anthropic-acme` |
+| Blob Storage export | on the **ai-gateway** project; S3 (or Azure Blob / GCS for those installs); **file type JSONL**, gzip; any frequency (every 20 minutes to weekly); full history; every field group **except `io` and `prompt`** |
+| Retention | keep the export **38 days** |
+
+**2. Tell the exporter where the export is** (`--prefix` is the export's prefix and the project id), and which
+connections bill **directly** to OpenAI or Anthropic. A connection you don't list (Azure OpenAI, Bedrock, Vertex, a
+proxy) is another bill and is never split:
+
+```
+./setup-ai-exporter.sh add-gateway-source --name langfuse-prod --type langfuse \
+    --bucket acme-langfuse-export --prefix cloudpi-export/<project id> \
+    --connection openai-acme=openai --connection anthropic-acme=anthropic \
+    --openai-projects proj_9xY --anthropic-all
+```
+
+Optional: `--agent-key <field>` when the agent's metadata field isn't called `agent`, and `--slice-keys owner,env` to
+keep only some metadata fields (by default every field of the key is kept). If one Langfuse connection is one
+OpenAI project, say so with `add-account-map --source langfuse-prod --provider openai --account proj_9xY
+--connection openai-acme`.
+
+**What you get:** the same rows as for LiteLLM, with the slice made of the key's fields, for example
+`AllocatedResourceId` = `agent=code-review-bot;env=prod;key_alias=code-review-bot;owner=dev`, plus `end_user` when the
+app sent a caller. In hashed mode the people (`user`, `end_user`, `owner`) and the key name are hashed; the agent and
+environment stay readable.
+
+**How it is read:** only windows whose manifest exists (Langfuse writes it last), each data file once. A window across
+midnight or a weekly window feeds every day it spans, each call going to its own day; a late or re-exported window
+re-totals its days, and a call in two windows counts once. Every day's result is one totals file in the exporter's own
+bucket, tokens only. An export that isn't JSON lines stops this source with a message ("set the export's file type to
+JSONL"), and its bill lines are written unsplit until it is fixed.
+
+### Any other gateway: the CloudPi usage record
+
+For a gateway the exporter has no reader for (an in-house proxy, Kong, Portkey, Cloudflare, API Management, a script),
+write one **CloudPi usage record** per billed call into your bucket, in UTC day folders (JSON lines, gzip optional,
+any file names), and add it with `--type cloudpi_record`:
+
+```
+<prefix>/2026-12-03/part-0001.jsonl.gz
+```
+```json
+{"event_id": "resp_8f2c...", "timestamp": "2026-12-03T05:31:40Z", "provider": "anthropic",
+ "model": "claude-haiku-4-5", "account": "default",
+ "usage": {"non_cache_input_tokens": 18, "output_tokens": 16, "cache_read_input_tokens": 0},
+ "tags": {"team": "development", "user": "abc1", "app": "checkout"}}
+```
+
+| Field | |
+|---|---|
+| `event_id`, `timestamp`, `provider`, `model`, `usage` | required. `timestamp` = request start with a time zone; `provider` = `openai` or `anthropic` (the bill the call is on) |
+| `usage` | whole numbers: `non_cache_input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_write_input_tokens`, and `cache_write_5m` / `cache_write_1h` (Anthropic; they must add up to the write) |
+| `tags` | optional, at most 32: who the call belongs to |
+| `account`, `status`, `api_key_id`, `model_id`, `service_tier`, `is_batch`, `schema_version` | optional |
+
+The record is **strict**: a field that may hold prompt or answer text (`messages`, `prompt`, `response`, `input`, ...)
+or any field not listed refuses the record, and refused records are counted by reason in the run log. Ways to produce
+it: a few lines in your proxy after each provider call (take `usage` from the provider's answer), a small function
+behind your gateway's log hook (Kong http-log, a Portkey webhook, Cloudflare Logpush), or a daily job that writes
+yesterday's folder. In a Python proxy, after an Anthropic call:
+
+```python
+u = response.usage                      # the provider's own counts; never the prompt or the answer
+record = {"event_id": response.id, "timestamp": started_at.isoformat(), "provider": "anthropic",
+          "model": response.model, "tags": {"team": team, "user": user_id},
+          "usage": {"non_cache_input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
+                    "cache_read_input_tokens": u.cache_read_input_tokens or 0,
+                    "cache_write_input_tokens": u.cache_creation_input_tokens or 0}}
+buffer.append(json.dumps(record))      # write the buffer to <prefix>/<UTC date>/part-<n>.jsonl.gz every few minutes
+```
+
+For OpenAI, `non_cache_input_tokens` = `prompt_tokens` − `prompt_tokens_details.cached_tokens`,
+`cache_read_input_tokens` = `cached_tokens`, `output_tokens` = `completion_tokens` (reasoning included).
+
+**Check your files before going live** with the exporter's own parser (prints what would be used and what is
+refused, and why; never the records themselves):
+
+```
+python -m ai_billing_exporter.gateway.kinds.cloudpi_record.check ./sample-day-folder
+```
+
 ## Day to day
 
 | Task | Command |
@@ -232,6 +324,8 @@ LiteLLM names its folders by the gateway's local date (with an account key) or w
 ID), so the exporter dates each file by when it was written instead. Keep the logs **38 days** (a lifecycle
 management rule). `set-gateway-source`, `remove-gateway-source`, `add-account-map` and `list-gateway-sources` work as
 on AWS; each redeploys the installed release's template with the new gateway settings.
+A Langfuse export in Blob Storage works the same way: `--type langfuse` with `--storage-account`, `--container`,
+`--prefix <export prefix>/<project id>` and `--connection` (see [Langfuse AI Gateway](#langfuse-ai-gateway)).
 
 ## Install on GCP
 
@@ -286,6 +380,8 @@ The job's service account gets **Storage Object Viewer** on that bucket, so you 
 bucket's IAM policy (it may be in another project). Keep the logs **38 days** (a lifecycle rule). `set-gateway-source`,
 `remove-gateway-source`, `add-account-map` and `list-gateway-sources` work as on AWS; each changes only the job's
 settings (no new build).
+A Langfuse export in GCS works the same way: `--type langfuse` with `--bucket`, `--prefix <export prefix>/<project
+id>` and `--connection` (see [Langfuse AI Gateway](#langfuse-ai-gateway)).
 
 ## Troubleshooting
 

@@ -533,6 +533,41 @@ t_gateway_dry_run_changes_nothing() {
 }
 
 # ---- runner ----
+# ---------- Langfuse sources (spec 147, langfuse-plan 4.8 - 4.9) ----------
+
+add_lf() { run add-gateway-source --name langfuse-prod --type langfuse --bucket "$LOGS" --prefix cloudpi-export/cmproj01 --openai-projects proj_1 "$@"; }
+
+t_add_a_langfuse_source() {
+  install_ok; logs_bucket "$LOGS"; : > "$FAKE_GCLOUD_LOG"
+  add_lf --connection openai-acme=openai --connection anthropic-acme=anthropic --agent-key bot --slice-keys owner,env
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "source in the config" env_has '{"name":"langfuse-prod","type":"langfuse","storage":"gcs","bucket":"acme-llm-logs","prefix":"cloudpi-export/cmproj01","scope":{"openai":{"projects":["proj_1"]}},"langfuse":{"connections":{"openai-acme":"openai","anthropic-acme":"anthropic"},"agent_key":"bot","slice_keys":["owner","env"]}}' &&
+  expect "read access on that bucket" [ "$(grants_on "$LOGS")" -eq 1 ] &&
+  expect "valid JSON" python -c "import json, sys; line = [l for l in open(sys.argv[1]) if l.startswith('AI_EXPORTER_CONFIG')][0]; json.loads(line.split(': ', 1)[1].strip()[1:-1])" "$D/deployed-env.yaml"
+}
+
+t_bad_langfuse_sources_are_refused_before_anything_changes() {
+  install_ok; logs_bucket "$LOGS"; rm -f "$D/updated"
+  local bad
+  for bad in "" "--connection openai-acme" "--connection openai-acme=azure" "--connection a=openai --connection a=openai"; do
+    eval "add_lf $bad"
+    expect "refused: $bad ($OUT)" [ "$CODE" -ne 0 ] && expect "nothing changed: $bad" [ ! -f "$D/updated" ] || return 1
+  done
+  run add-gateway-source --name langfuse-prod --type langfuse --bucket "$LOGS" --openai-projects proj_1 --connection a=openai
+  expect "a prefix is required" [ "$CODE" -ne 0 ] && expect "says project id" grep -q "project id" <<< "$OUT" &&
+  add_gw litellm "$LOGS" --openai-projects proj_2 --connection a=openai
+  expect "litellm takes no connections" [ "$CODE" -ne 0 ]
+}
+
+t_langfuse_account_map_matches_on_the_connection() {
+  install_ok; logs_bucket "$LOGS"; add_lf --connection openai-acme=openai
+  run add-account-map --source langfuse-prod --provider openai --account proj_1 --connection openai-acme
+  expect "added ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "map" env_has '"gateway_account_map": [{"source":"langfuse-prod","provider":"openai","account":"proj_1","match":{"connection":"openai-acme"}}]' &&
+  run add-account-map --source langfuse-prod --provider openai --account proj_1 --api-base https://x
+  expect "litellm match refused for langfuse" [ "$CODE" -ne 0 ]
+}
+
 TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
 for t in $TESTS; do
   if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi

@@ -420,6 +420,50 @@ t_reinstall_keeps_the_gateway_sources() {
   expect "still remembered" grep -q "^GW_SOURCE_litellm-prod=" "$AI_EXPORTER_STATE"
 }
 
+# ---------- Langfuse sources (spec 147, langfuse-plan 4.8 - 4.9) ----------
+
+add_lf() { run add-gateway-source --name langfuse-prod --type langfuse --bucket acme-langfuse-export --prefix cloudpi-export/cmproj01 --openai-projects proj_9xY "$@"; }
+LF_BLOCK='\"langfuse\":{\"connections\":{\"openai-acme\":\"openai\",\"anthropic-acme\":\"anthropic\"},\"agent_key\":\"bot\",\"slice_keys\":[\"owner\",\"env\"]}'
+
+t_add_a_langfuse_source() {
+  install_ok && add_lf --connection openai-acme=openai --connection anthropic-acme=anthropic --agent-key bot --slice-keys owner,env
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "type" up_has '\"type\":\"langfuse\",\"storage\":\"s3\",\"bucket\":\"acme-langfuse-export\",\"prefix\":\"cloudpi-export/cmproj01\"' &&
+  expect "its own block" up_has "$LF_BLOCK" &&
+  expect "read access on the export folder only" up_has '"ParameterKey":"GatewayLogObjectArns","ParameterValue":"arn:aws:s3:::acme-langfuse-export/cloudpi-export/cmproj01/*"' &&
+  run list-gateway-sources
+  expect "listed as langfuse" grep -q "langfuse-prod: langfuse logs at s3://acme-langfuse-export/cloudpi-export/cmproj01/" <<< "$OUT"
+}
+
+t_a_langfuse_source_with_only_its_connections() {
+  install_ok && add_lf --connection openai-acme=openai
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "defaults left to the exporter" up_has '\"langfuse\":{\"connections\":{\"openai-acme\":\"openai\"}}}'
+}
+
+t_bad_langfuse_sources_are_refused_before_anything_changes() {
+  install_ok
+  local bad
+  for bad in "" "--connection openai-acme" "--connection openai-acme=azure" "--connection 'my conn=openai'" \
+             "--connection a=openai --connection a=anthropic" "--connection a=openai --agent-key 'a b'" \
+             "--connection a=openai --slice-keys 'x y'"; do
+    eval "add_lf $bad"
+    expect "refused: $bad ($OUT)" [ "$CODE" -ne 0 ] && expect "no stack update: $bad" ! log_has "update-stack" || return 1
+  done
+  add_gw --openai-projects proj_9xY --connection openai-acme=openai
+  expect "litellm takes no connections" [ "$CODE" -ne 0 ] && expect "says langfuse only" grep -q "langfuse only" <<< "$OUT"
+}
+
+t_langfuse_account_map_matches_on_the_connection() {
+  install_ok && add_lf --connection openai-acme=openai && add_gw --openai-projects proj_other
+  run add-account-map --source langfuse-prod --provider openai --account proj_9xY --connection openai-acme
+  expect "added ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "map" up_has '{\"source\":\"langfuse-prod\",\"provider\":\"openai\",\"account\":\"proj_9xY\",\"match\":{\"connection\":\"openai-acme\"}}' &&
+  run add-account-map --source langfuse-prod --provider openai --account proj_9xY --model-id x
+  expect "litellm match refused for langfuse" [ "$CODE" -ne 0 ] && expect "says connection" grep -q -- "--connection" <<< "$OUT" &&
+  run add-account-map --source litellm-prod --provider openai --account proj_other --connection openai-acme
+  expect "connection refused for litellm" [ "$CODE" -ne 0 ]
+}
+
 TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
 for t in $TESTS; do
   if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi
