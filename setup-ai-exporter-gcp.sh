@@ -1,0 +1,609 @@
+#!/bin/bash
+# =============================================================================
+# CloudPi - AI billing exporter setup, GCP edition
+# =============================================================================
+# Installs the AI billing exporter in YOUR Google Cloud project: one Cloud Run job that collects Anthropic (Claude)
+# and OpenAI cost and usage every day, converts it to FOCUS 1.5 and writes it to a new private GCS bucket. The same
+# exporter and the same commands as setup-ai-exporter.sh on AWS. See AI-BILLING-EXPORTER.md.
+#
+#   ./setup-ai-exporter-gcp.sh install --release ai-exporter-1.0.0 --org-id 44 --region us-central1
+#   ./setup-ai-exporter-gcp.sh upgrade ai-exporter-1.1.0
+#   ./setup-ai-exporter-gcp.sh set-key openai        # store a new admin key (key rotation)
+#   ./setup-ai-exporter-gcp.sh run-now               # start today's run now
+#   ./setup-ai-exporter-gcp.sh status
+#   ./setup-ai-exporter-gcp.sh uninstall [--delete-data]
+#
+# The release's GCP package (ai-exporter-gcp-<version>.tar.gz: a Dockerfile, the exporter and its pinned versions) is
+# downloaded into ./ai-exporter/<tag>, checked against the SHA-256 in the release manifest (pin it with
+# --expect-sha256 obtained from CloudPi through another channel), and built by Cloud Build in your project
+# (`gcloud run jobs deploy --source`): no image of ours is pulled from a registry.
+# Admin keys go to Secret Manager only through private temporary files: never on a command line, never in a log,
+# never in the state file. They are read from a hidden prompt (or ANTHROPIC_ADMIN_KEY / OPENAI_ADMIN_KEY).
+# Each stack has its own state files (.cloudpi-ai-exporter-gcp.<stack>.state and .params.state: ids and settings).
+# Needs: the gcloud CLI, signed in (gcloud auth login) as an Owner of the project, curl, sha256sum (or shasum).
+# =============================================================================
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORK_ROOT="${AI_EXPORTER_DIR:-$SCRIPT_DIR/ai-exporter}"
+STATE_FILE="" PARAMS_STATE=""   # one pair per stack, set in main once --stack is known
+RELEASE_BASE="${AI_EXPORTER_RELEASE_BASE:-https://github.com/PurpleDataInc-TX/cloudpi/releases/download}"
+MONITORING_API="${AI_EXPORTER_MONITORING_API:-https://monitoring.googleapis.com/v3}"
+IAM_RETRIES="${AI_EXPORTER_IAM_RETRIES:-12}" IAM_RETRY_SECONDS="${AI_EXPORTER_IAM_RETRY_SECONDS:-10}"
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
+
+DRY_RUN=false ASSUME_YES=false DELETE_DATA=false
+STACK="cloudpi-ai-exporter" PROJECT="" REGION="" RELEASE="" ORG_ID="" PROVIDERS="anthropic,openai" BACKFILL=2
+REQUESTER_MODE="full" SCHEDULE="0 6 * * *" ALARM_EMAIL="" OUTPUT_BUCKET="" OUTPUT_PREFIX="ai-billing" CLOUDPI_SA=""
+POSITIONAL="" EXPECT_SHA="" SOURCE_PATH="" SOURCE_SHA="" WORKDIR="" ACCOUNT=""
+ANTHROPIC_KEY="" OPENAI_KEY=""
+SECRET_anthropic="" SECRET_openai=""   # the stack's Secret Manager secrets (resolve_secret_ids)
+trap '[ -z "$WORKDIR" ] || rm -rf "$WORKDIR"' EXIT
+
+log_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
+log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
+log_error() { echo -e "${RED}[ERROR]${NC} $1" >&2; }
+log_step() { echo -e "${BLUE}[STEP]${NC} $1"; }
+log_done() {  # log_done <what was done> <what a dry run would do>: a dry run never claims a change
+    if $DRY_RUN; then [ -z "$2" ] || echo "  (dry run) would $2"; else [ -z "$1" ] || log_info "$1"; fi
+}
+log_dry_run_end() { log_info "dry run finished: nothing was changed. Run the same command without --dry-run to apply it."; }
+die() { log_error "$1"; exit 1; }
+usage_error() { log_error "$1"; echo "Run ./setup-ai-exporter-gcp.sh --help for the options." >&2; exit 2; }
+
+# Every gcloud call names the project (never the CLI's changing default). Reads change nothing and always run;
+# anything that changes GCP goes through `mutate`, which a dry run only prints.
+gc() { gcloud "$@" --project "$PROJECT" --quiet; }
+query() { gc "$@"; }
+mutate() {
+    if $DRY_RUN; then echo "  (dry run) gcloud $* --project $PROJECT"; return 0; fi
+    gc "$@"
+}
+
+# A role granted to a service account created moments earlier can fail while IAM does not see it yet ("Service account
+# ... does not exist"): retried for a while. Any other error stops at once.
+mutate_iam() {
+    if $DRY_RUN; then mutate "$@"; return 0; fi
+    local try=1 err
+    err="$(private_file ai-exporter-iam-error)"
+    until gc "$@" > /dev/null 2> "$err"; do
+        if [ "$try" -ge "$IAM_RETRIES" ] || ! grep -qiE "does not exist|not found|INVALID_ARGUMENT" "$err"; then
+            sed 's/^/  /' "$err" >&2; rm -f "$err"
+            return 1
+        fi
+        log_info "waiting for the new service account to reach IAM ($try/$IAM_RETRIES)..."
+        sleep "$IAM_RETRY_SECONDS"; try=$((try + 1))
+    done
+    rm -f "$err"
+}
+
+usage() {
+    cat <<'EOF'
+Usage: ./setup-ai-exporter-gcp.sh <command> [options]
+
+Commands
+  install            deploy the exporter (bucket, Cloud Run job, daily schedule, secrets, alert) and store the admin keys
+  upgrade <tag>      move the job to another release; settings and keys stay as they are
+  set-key <provider> store a new admin key for anthropic or openai (key rotation)
+  run-now            start a run now instead of waiting for the daily schedule
+  status             the job's last executions and the newest run logs
+  uninstall          delete everything; the bucket with the FOCUS files is kept unless --delete-data
+
+Install options
+  --release <tag>              REQUIRED. GitHub Release of cloudpi to install, for example ai-exporter-1.0.0
+  --org-id <id>                REQUIRED. Your CloudPi organization id
+  --region <region>            REQUIRED. Cloud Run region, for example us-central1; it must also offer Cloud Scheduler
+  --project <id>               project to install into (default: gcloud's current project)
+  --providers <list>           anthropic,openai (default), anthropic or openai
+  --stack <name>               name of this install (default cloudpi-ai-exporter; lowercase, at most 24 characters)
+  --backfill-months <n>        whole months before this one to collect once (default 2: 3 months with this one)
+  --requester-mode <mode>      full (user ids, names, e-mails; default; CloudPi needs it) or hashed
+  --schedule <expression>      daily schedule, cron, UTC (default "0 6 * * *")
+  --alarm-email <address>      e-mail told when a run fails
+  --output-bucket <name>       bucket for the FOCUS files (default <stack>-focus-<project>)
+  --output-prefix <prefix>     folder in that bucket (default ai-billing)
+  --cloudpi-service-account <email>
+                               the service account CloudPi reads the files with: read-only access to the bucket
+  --expect-sha256 <sha256>     install/upgrade only a GCP package with this SHA-256 (from CloudPi)
+
+General options
+  --dry-run                    print what would change, change nothing
+  --yes                        do not ask (uninstall)
+  --delete-data                uninstall: also delete the bucket and every FOCUS file in it
+  -h, --help
+
+Admin keys: the script asks for them with a hidden prompt. Without a terminal, set ANTHROPIC_ADMIN_KEY and/or
+OPENAI_ADMIN_KEY in the environment instead. Gateway sources (cost per team / user) are not available on GCP yet.
+EOF
+}
+
+# -- small helpers ---------------------------------------------------------------------------------------------------
+need_tool() { command -v "$1" > /dev/null 2>&1 || die "$1 is not installed or not on the PATH"; }
+sha256_of() {
+    if command -v sha256sum > /dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+json_field() {  # json_field <file> <key>: a string value from the flat manifest.json
+    sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$1" | head -n 1
+}
+json_name() { sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1; }   # stdin: a JSON answer
+download() {  # download <url> <target>
+    local url="$1" target="$2" tmp
+    tmp="$(mktemp "$target.XXXXXX")"
+    if ! curl -fsSL --retry 3 --retry-delay 2 -o "$tmp" "$url"; then
+        rm -f "$tmp"
+        die "could not download $url (is that release published?)"
+    fi
+    mv -f "$tmp" "$target"
+}
+check_value() {  # check_value <flag> <value> <regex> <what>
+    [[ "$2" =~ $3 ]] || usage_error "$1 must be $4 (got '$2')"
+}
+need_value() {  # need_value <flag> <next argument...>: the flag must be followed by a value that is not another flag
+    [ $# -ge 2 ] && [ -n "$2" ] && [[ "$2" != --* ]] || usage_error "$1 needs a value"
+}
+json_escape() { local s="${1//\\/\\\\}"; printf '%s' "${s//\"/\\\"}"; }
+yaml_quote() { local s="${1//\'/\'\'}"; printf "'%s'" "$s"; }   # a YAML single-quoted scalar
+private_file() {  # private_file <name>: a new file only this user can read, inside $WORKDIR (removed on any exit)
+    [ -n "$WORKDIR" ] || die "internal error: no work folder for a private file"
+    (umask 077; mktemp "$WORKDIR/$1.XXXXXX")
+}
+gc_path() {  # a path gcloud can open: on Windows (Git Bash) gcloud is a Windows program
+    if command -v cygpath > /dev/null 2>&1; then cygpath -m "$1"; else echo "$1"; fi
+}
+provider_on() { [[ ",$PROVIDERS," == *",$1,"* ]]; }
+secret_id() { local v="SECRET_$1"; echo "${!v}"; }
+resolve_secret_ids() {  # each stack has its own secrets (review 2026-12-04: one shared name let a second stack
+    # overwrite the first one's keys and an uninstall delete them). The name saved at install is kept; an install
+    # made before per-stack names keeps the shared name it uses; a new install names them after the stack.
+    local p saved
+    for p in anthropic openai; do
+        saved="$(state_get "SECRET_$p")"
+        if [ -n "$saved" ]; then printf -v "SECRET_$p" '%s' "$saved"
+        elif [ -f "$STATE_FILE" ]; then printf -v "SECRET_$p" '%s' "$p-admin-key"
+        else printf -v "SECRET_$p" '%s' "${STACK}-$p-admin-key"; fi
+    done
+}
+secret_owner() { query secrets describe "$1" --format='value(labels.managed-by)' 2>/dev/null; }   # exit 1: no secret
+require_own_secret() {  # require_own_secret <id>: refuse a secret this install did not create
+    local owner
+    if owner="$(secret_owner "$1")" && [ "$owner" != "$STACK" ]; then
+        die "a secret named $1 already exists in project $PROJECT and is not this install's (label managed-by: ${owner:-none}); use another --stack name, or remove that secret"
+    fi
+}
+
+# Names, all from the stack (a GCP service account id is at most 30 characters)
+job_name() { echo "$STACK"; }
+job_sa() { echo "${STACK}-job@${PROJECT}.iam.gserviceaccount.com"; }
+scheduler_sa() { echo "${STACK}-sched@${PROJECT}.iam.gserviceaccount.com"; }
+scheduler_job() { echo "${STACK}-daily"; }
+
+# -- release ---------------------------------------------------------------------------------------------------------
+fetch_release() {
+    local tag="$1" base dir manifest file got want
+    [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "release '$tag' is not a valid tag (for example ai-exporter-1.0.0)"
+    base="$RELEASE_BASE/$tag"; dir="$WORK_ROOT/$tag"
+    mkdir -p "$dir"
+    log_info "downloading release $tag from $base"
+    download "$base/ai-exporter-manifest.json" "$dir/ai-exporter-manifest.json"
+    manifest="$dir/ai-exporter-manifest.json"
+    [ "$(json_field "$manifest" tag)" = "$tag" ] || die "the manifest of release $tag names release '$(json_field "$manifest" tag)': the release files do not belong together"
+    file="$(json_field "$manifest" gcp_source_file)"
+    [ -n "$file" ] || die "release $tag has no GCP edition (its manifest has no gcp_source_file): use a newer release"
+    [[ "$file" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.tar\.gz$ ]] || die "the manifest of release $tag has no valid gcp_source_file"
+    want="$(json_field "$manifest" gcp_source_sha256)"
+    if [ -f "$dir/$file" ] && [ "$(sha256_of "$dir/$file")" = "$want" ]; then
+        log_info "$file is already here and matches the release"
+    else
+        download "$base/$file" "$dir/$file"
+    fi
+    got="$(sha256_of "$dir/$file")"
+    [ -n "$want" ] && [ "$got" = "$want" ] || die "the GCP package is damaged: its SHA-256 is ${got:0:12}..., the release says ${want:0:12}... (download the release again)"
+    if [ -n "$EXPECT_SHA" ] && [ "$got" != "$EXPECT_SHA" ]; then
+        die "the release package (SHA-256 ${got:0:12}...) does not match --expect-sha256 ${EXPECT_SHA:0:12}...: nothing was installed"
+    fi
+    SOURCE_PATH="$dir/$file"; SOURCE_SHA="$got"; RELEASE="$tag"
+    log_info "release $tag verified (package SHA-256 ${SOURCE_SHA:0:12}...)"
+}
+
+unpack_source() {  # the package into a fresh folder of $WORKDIR; prints it
+    local dir="$WORKDIR/source"
+    rm -rf "$dir"; mkdir -p "$dir"
+    tar -xzf "$SOURCE_PATH" -C "$dir"
+    [ -f "$dir/Dockerfile" ] || die "the GCP package has no Dockerfile"
+    echo "$dir"
+}
+
+# -- GCP -------------------------------------------------------------------------------------------------------------
+check_gcloud() {
+    need_tool gcloud
+    ACCOUNT="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null | head -n 1)"
+    [ -n "$ACCOUNT" ] || die "gcloud is not signed in (run: gcloud auth login)"
+    [ -n "$PROJECT" ] || PROJECT="$(gcloud config get-value project 2>/dev/null || true)"
+    if [ -z "$PROJECT" ] || [ "$PROJECT" = "(unset)" ]; then
+        usage_error "no project: pass --project <id> or run gcloud config set project <id>"
+    fi
+    check_value --project "$PROJECT" '^[a-z][a-z0-9-]{4,28}[a-z0-9]$' "a project id"
+    query projects describe "$PROJECT" --format='value(projectId)' > /dev/null 2>&1 \
+        || die "project $PROJECT is not available to $ACCOUNT"
+    log_info "working as $ACCOUNT, project $PROJECT"
+}
+
+ensure_service_account() {  # ensure_service_account <id> <display name>
+    local email="$1@$PROJECT.iam.gserviceaccount.com"
+    if query iam service-accounts describe "$email" --format='value(email)' > /dev/null 2>&1; then return 0; fi
+    mutate iam service-accounts create "$1" --display-name "$2" > /dev/null
+    log_done "service account $email created" "create the service account $email"
+}
+
+write_env_file() {  # write_env_file <file>: the job's environment (no secrets: the keys stay in Secret Manager)
+    local file="$1" ant=false oai=false ant_secret="" oai_secret="" config
+    if provider_on anthropic; then ant=true; ant_secret="$(secret_id anthropic)"; fi
+    if provider_on openai; then oai=true; oai_secret="$(secret_id openai)"; fi
+    config="{\"org_id\": \"$(json_escape "$ORG_ID")\", \"output\": {\"bucket\": \"$OUTPUT_BUCKET\", \"prefix\": \"$(json_escape "$OUTPUT_PREFIX")\"},"
+    config="$config \"requester_mode\": \"$REQUESTER_MODE\", \"backfill_months\": $BACKFILL, \"sources\": {"
+    config="$config \"anthropic\": {\"enabled\": $ant, \"secret_name\": \"$ant_secret\"},"
+    config="$config \"openai\": {\"enabled\": $oai, \"secret_name\": \"$oai_secret\"}}}"
+    {
+        printf 'AI_EXPORTER_CONFIG: %s\n' "$(yaml_quote "$config")"
+        printf 'OUTPUT_BUCKET: %s\n' "$(yaml_quote "$OUTPUT_BUCKET")"
+        printf 'OUTPUT_PREFIX: %s\n' "$(yaml_quote "$OUTPUT_PREFIX")"
+        printf 'GCP_PROJECT: %s\n' "$(yaml_quote "$PROJECT")"
+    } > "$file"
+}
+
+deploy_job() {  # deploy_job <env file>: build the package with Cloud Build and create or update the Cloud Run job
+    local env="$1" src
+    src="$(unpack_source)"
+    log_step "building and deploying the Cloud Run job $(job_name) in $REGION (Cloud Build, a few minutes)"
+    mutate run jobs deploy "$(job_name)" --source "$(gc_path "$src")" --region "$REGION" \
+        --service-account "$(job_sa)" --env-vars-file "$(gc_path "$env")" \
+        --tasks 1 --max-retries 0 --task-timeout 4h --memory 2Gi --cpu 1 \
+        || die "the job deploy failed: see Cloud Build's history in project $PROJECT. In newer projects the build runs as the Compute Engine default service account (<project-number>-compute@developer.gserviceaccount.com), which then needs roles/cloudbuild.builds.builder: grant it and run the same command again"
+}
+
+store_key() {  # store_key <provider> <key>: a new secret version, through a private temporary file
+    local provider="$1" key="$2" id tmp
+    [ -n "$key" ] || die "refusing to store an empty $provider admin key"
+    id="$(secret_id "$provider")"
+    require_own_secret "$id"
+    if $DRY_RUN; then log_done "" "store the $provider admin key as a new version of secret $id"; return 0; fi
+    tmp="$(private_file ai-exporter-key)"
+    printf '%s' "$key" > "$tmp"
+    gc secrets versions add "$id" --data-file "$(gc_path "$tmp")" > /dev/null \
+        || { rm -f "$tmp"; die "could not store the $provider admin key in secret $id"; }
+    rm -f "$tmp"
+    log_info "$provider admin key stored in Secret Manager ($id)"
+}
+
+ensure_secret() {  # ensure_secret <provider>: the secret, readable by the job's service account only
+    local id; id="$(secret_id "$1")"
+    require_own_secret "$id"
+    if ! query secrets describe "$id" --format='value(name)' > /dev/null 2>&1; then
+        mutate secrets create "$id" --replication-policy automatic --labels "managed-by=$STACK" > /dev/null
+        log_done "secret $id created" "create the secret $id"
+    fi
+    mutate_iam secrets add-iam-policy-binding "$id" --member "serviceAccount:$(job_sa)" \
+        --role roles/secretmanager.secretAccessor || die "could not let the job read the secret $id"
+}
+
+ensure_bucket() {
+    if query storage buckets describe "gs://$OUTPUT_BUCKET" --format='value(name)' > /dev/null 2>&1; then
+        [ -f "$STATE_FILE" ] || die "the bucket $OUTPUT_BUCKET already exists (kept from an earlier install?): pass --output-bucket <another name>, or delete it first (its FOCUS files go with it). Nothing was deployed"
+        log_info "bucket $OUTPUT_BUCKET exists"
+    else
+        mutate storage buckets create "gs://$OUTPUT_BUCKET" --location "$REGION" --uniform-bucket-level-access \
+            --public-access-prevention > /dev/null || die "could not create the bucket $OUTPUT_BUCKET"
+        log_done "bucket $OUTPUT_BUCKET created (private, uniform access)" "create the bucket $OUTPUT_BUCKET (private, uniform access)"
+    fi
+    local rule; rule="$(private_file ai-exporter-lifecycle)"
+    printf '{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 90, "matchesPrefix": ["%s/_runs/"]}}]}\n' \
+        "$(json_escape "$OUTPUT_PREFIX")" > "$rule"
+    mutate storage buckets update "gs://$OUTPUT_BUCKET" --lifecycle-file "$(gc_path "$rule")" > /dev/null
+    mutate_iam storage buckets add-iam-policy-binding "gs://$OUTPUT_BUCKET" --member "serviceAccount:$(job_sa)" \
+        --role roles/storage.objectAdmin || die "could not let the job write the bucket $OUTPUT_BUCKET"
+    if [ -n "$CLOUDPI_SA" ]; then
+        mutate_iam storage buckets add-iam-policy-binding "gs://$OUTPUT_BUCKET" --member "serviceAccount:$CLOUDPI_SA" \
+            --role roles/storage.objectViewer || die "could not let CloudPi ($CLOUDPI_SA) read the bucket"
+        log_done "CloudPi ($CLOUDPI_SA) may read the FOCUS files" "let CloudPi ($CLOUDPI_SA) read the FOCUS files"
+    fi
+}
+
+ensure_schedule() {
+    local uri="https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/$(job_name):run" verb=create
+    mutate_iam run jobs add-iam-policy-binding "$(job_name)" --region "$REGION" \
+        --member "serviceAccount:$(scheduler_sa)" --role roles/run.invoker || die "could not let the scheduler start the job"
+    if query scheduler jobs describe "$(scheduler_job)" --location "$REGION" --format='value(name)' > /dev/null 2>&1; then
+        verb=update
+    fi
+    mutate scheduler jobs "$verb" http "$(scheduler_job)" --location "$REGION" --schedule "$SCHEDULE" --time-zone UTC \
+        --uri "$uri" --http-method POST --oauth-service-account-email "$(scheduler_sa)" > /dev/null \
+        || die "could not create the daily schedule $(scheduler_job)"
+    log_done "daily schedule $(scheduler_job): \"$SCHEDULE\" UTC" "schedule the job daily at \"$SCHEDULE\" UTC"
+}
+
+monitoring() {  # monitoring <method> <path> [json file]: the Cloud Monitoring REST API; the token via a private file
+    local method="$1" path="$2" body="${3:-}" header token out
+    header="$(private_file ai-exporter-auth)"
+    token="$(gcloud auth print-access-token 2>/dev/null)" || { rm -f "$header"; return 1; }
+    printf 'Authorization: Bearer %s\n' "$token" > "$header"
+    # The project pays the quota of these calls (a user's token otherwise counts against gcloud's own project).
+    local args=(-sS --fail-with-body -X "$method" -H "@$header" -H "X-Goog-User-Project: $PROJECT")
+    [ -z "$body" ] || args+=(-H "Content-Type: application/json" --data-binary "@$body")
+    if ! out="$(curl "${args[@]}" "$MONITORING_API/projects/$PROJECT/$path")"; then
+        rm -f "$header"
+        [ -z "$out" ] || log_error "Cloud Monitoring answered: $out"   # Google's error text: never the token
+        return 1
+    fi
+    rm -f "$header"
+    echo "$out"
+}
+
+ensure_alert() {  # an alert on failed executions of the job (+ an e-mail channel when given); its names in the state
+    local body answer
+    if $DRY_RUN; then log_done "" "create an alert on failed executions of $(job_name)${ALARM_EMAIL:+, mailing $ALARM_EMAIL}"; return 0; fi
+    if [ -n "$POLICY" ]; then log_info "the failed-run alert exists"; return 0; fi
+    if [ -n "$ALARM_EMAIL" ]; then
+        body="$(private_file ai-exporter-channel)"
+        printf '{"type": "email", "displayName": "%s failed runs", "labels": {"email_address": "%s"}}\n' \
+            "$STACK" "$(json_escape "$ALARM_EMAIL")" > "$body"
+        answer="$(monitoring POST notificationChannels "$body")" || die "could not create the e-mail notification channel"
+        CHANNEL="$(json_name <<< "$answer")"
+    else
+        log_warn "no --alarm-email: a failed run raises the alert, but nobody is told. Add --alarm-email <address>, or watch the alert yourself"
+    fi
+    body="$(private_file ai-exporter-policy)"
+    printf '{"displayName": "AI billing exporter: a run failed (%s)", "combiner": "OR", "conditions": [{"displayName": "failed execution", "conditionThreshold": {"filter": "resource.type = \\"cloud_run_job\\" AND resource.labels.job_name = \\"%s\\" AND metric.type = \\"run.googleapis.com/job/completed_execution_count\\" AND metric.labels.result = \\"failed\\"", "comparison": "COMPARISON_GT", "thresholdValue": 0, "duration": "0s", "aggregations": [{"alignmentPeriod": "300s", "perSeriesAligner": "ALIGN_DELTA"}]}}], "notificationChannels": [%s]}\n' \
+        "$STACK" "$(job_name)" "${CHANNEL:+\"$CHANNEL\"}" > "$body"
+    answer="$(monitoring POST alertPolicies "$body")" || die "could not create the failed-run alert"
+    POLICY="$(json_name <<< "$answer")"
+    log_info "failed-run alert created${ALARM_EMAIL:+ (mails $ALARM_EMAIL)}"
+}
+
+# -- admin keys ------------------------------------------------------------------------------------------------------
+read_key() {  # read_key <provider>: prints the key; from the environment, else a hidden prompt
+    local provider="$1" var label key=""
+    if [ "$provider" = "anthropic" ]; then var="ANTHROPIC_ADMIN_KEY"; label="Anthropic Admin API key"; else var="OPENAI_ADMIN_KEY"; label="OpenAI Admin API key"; fi
+    key="${!var:-}"
+    if [ -z "$key" ]; then
+        [ -t 0 ] || die "no $label: set $var in the environment, or run this in a terminal to be asked for it"
+        read -r -s -p "$label: " key; echo >&2
+    fi
+    [ -n "$key" ] || die "the $label is empty"
+    [[ "$key" =~ ^[A-Za-z0-9_-]+$ ]] || die "the $label has unexpected characters (spaces or line breaks?)"
+    if [ "$provider" = "anthropic" ] && [[ "$key" != sk-ant-admin* ]]; then
+        log_warn "the Anthropic key does not start with sk-ant-admin: usage and cost reports need an Admin API key" >&2
+    fi
+    if [ "$provider" = "openai" ] && [[ "$key" != sk-admin-* ]]; then
+        log_warn "the OpenAI key does not start with sk-admin-: usage and cost reports need an Admin key" >&2
+    fi
+    echo "$key"
+}
+
+# -- state -----------------------------------------------------------------------------------------------------------
+POLICY="" CHANNEL=""
+save_state() {  # ids and names only, never a key
+    $DRY_RUN && return 0
+    (umask 077; printf '%s\n' "STACK=$STACK" "PROJECT=$PROJECT" "REGION=$REGION" "RELEASE=$RELEASE" "ORG_ID=$ORG_ID" \
+        "PROVIDERS=$PROVIDERS" "OUTPUT_BUCKET=$OUTPUT_BUCKET" "OUTPUT_PREFIX=$OUTPUT_PREFIX" "SCHEDULE=$SCHEDULE" \
+        "ALERT_POLICY=$POLICY" "ALERT_CHANNEL=$CHANNEL" "SECRET_anthropic=$SECRET_anthropic" "SECRET_openai=$SECRET_openai" > "$STATE_FILE")
+}
+state_get() { if [ -f "$STATE_FILE" ]; then sed -n "s/^$1=//p" "$STATE_FILE" | head -n 1; fi; }
+load_state() {
+    [ -f "$STATE_FILE" ] || die "no install found for stack $STACK ($STATE_FILE is missing): run ./setup-ai-exporter-gcp.sh install first, or pass --stack <name>"
+    local saved; saved="$(state_get PROJECT)"
+    if [ -n "$PROJECT" ] && [ "$PROJECT" != "$saved" ]; then die "the stack $STACK is installed in project $saved, not $PROJECT"; fi
+    PROJECT="$saved"; REGION="$(state_get REGION)"; RELEASE="$(state_get RELEASE)"; ORG_ID="$(state_get ORG_ID)"
+    PROVIDERS="$(state_get PROVIDERS)"; OUTPUT_BUCKET="$(state_get OUTPUT_BUCKET)"; OUTPUT_PREFIX="$(state_get OUTPUT_PREFIX)"
+    SCHEDULE="$(state_get SCHEDULE)"; POLICY="$(state_get ALERT_POLICY)"; CHANNEL="$(state_get ALERT_CHANNEL)"
+    resolve_secret_ids
+}
+
+# -- commands --------------------------------------------------------------------------------------------------------
+cmd_install() {
+    [ -n "$RELEASE" ] || usage_error "--release <tag> is required"
+    [ -n "$ORG_ID" ] || usage_error "--org-id <id> is required"
+    [ -n "$REGION" ] || usage_error "--region <region> is required, for example us-central1"
+    check_value --org-id "$ORG_ID" '^[A-Za-z0-9_-]+$' "letters, digits, '_' or '-'"
+    check_value --region "$REGION" '^[a-z]+-[a-z]+[0-9]+$' "a Cloud Run region, for example us-central1"
+    [[ "$PROVIDERS" =~ ^(anthropic|openai)(,(anthropic|openai))?$ ]] || usage_error "--providers must be anthropic, openai or anthropic,openai (got '$PROVIDERS')"
+    check_value --backfill-months "$BACKFILL" '^([0-9]|[1-9][0-9]|1[01][0-9]|120)$' "a whole number from 0 to 120"
+    check_value --requester-mode "$REQUESTER_MODE" '^(full|hashed)$' "full or hashed"
+    check_value --schedule "$SCHEDULE" '^[0-9*/,-]+( [0-9A-Za-z*/,?-]+){4}$' "a cron expression with five fields, for example \"0 6 * * *\""
+    check_value --output-prefix "$OUTPUT_PREFIX" '^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$' "a folder name"
+    [ -z "$CLOUDPI_SA" ] || check_value --cloudpi-service-account "$CLOUDPI_SA" '^[a-z][a-z0-9-]{4,29}@[a-z0-9.-]+\.iam\.gserviceaccount\.com$' "a service account e-mail"
+    [ -z "$ALARM_EMAIL" ] || check_value --alarm-email "$ALARM_EMAIL" '^[^@[:space:]"]+@[^@[:space:]"]+\.[^@[:space:]"]+$' "an e-mail address"
+    need_tool curl
+    if provider_on anthropic; then ANTHROPIC_KEY="$(read_key anthropic)"; fi
+    if provider_on openai; then OPENAI_KEY="$(read_key openai)"; fi
+    WORKDIR="$(mktemp -d)"
+    check_gcloud
+    OUTPUT_BUCKET="${OUTPUT_BUCKET:-$STACK-focus-$PROJECT}"
+    check_value --output-bucket "$OUTPUT_BUCKET" '^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$' "a bucket name (3-63 characters); pass a shorter --output-bucket"
+    if [ -f "$STATE_FILE" ]; then
+        [ "$(state_get PROJECT)" = "$PROJECT" ] || die "the stack $STACK is already installed in project $(state_get PROJECT): use --stack <another name> for a second install"
+        POLICY="$(state_get ALERT_POLICY)"; CHANNEL="$(state_get ALERT_CHANNEL)"
+    fi
+    resolve_secret_ids
+    fetch_release "$RELEASE"
+    log_step "enabling the APIs the exporter needs"
+    mutate services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com \
+        cloudscheduler.googleapis.com secretmanager.googleapis.com monitoring.googleapis.com iam.googleapis.com \
+        storage.googleapis.com > /dev/null || die "could not enable the APIs (is billing turned on for $PROJECT?)"
+    ensure_service_account "${STACK}-job" "AI billing exporter: the job"
+    ensure_service_account "${STACK}-sched" "AI billing exporter: starts the job"
+    ensure_bucket
+    local p
+    for p in anthropic openai; do
+        if provider_on "$p"; then ensure_secret "$p"; fi
+    done
+    [ -z "$ANTHROPIC_KEY" ] || store_key anthropic "$ANTHROPIC_KEY"
+    [ -z "$OPENAI_KEY" ] || store_key openai "$OPENAI_KEY"
+    ANTHROPIC_KEY="" OPENAI_KEY=""
+    local env; env="$(private_file ai-exporter-env)"
+    write_env_file "$env"
+    if $DRY_RUN; then sed 's/^/  (dry run)   env /' "$env"; fi
+    deploy_job "$env"
+    $DRY_RUN || (umask 077; cp "$env" "$PARAMS_STATE")
+    ensure_schedule
+    ensure_alert
+    save_state
+    if $DRY_RUN; then log_dry_run_end; return 0; fi
+    log_info "installed. Files go to gs://$OUTPUT_BUCKET/$OUTPUT_PREFIX/ every day at \"$SCHEDULE\" UTC."
+    log_info "start a run now with: ./setup-ai-exporter-gcp.sh run-now --stack $STACK"
+}
+
+cmd_upgrade() {
+    [ -n "$POSITIONAL" ] || usage_error "upgrade needs the release tag: ./setup-ai-exporter-gcp.sh upgrade <tag>"
+    load_state
+    [ -f "$PARAMS_STATE" ] || die "the settings of stack $STACK are missing ($PARAMS_STATE): run install again with the same options"
+    need_tool curl
+    WORKDIR="$(mktemp -d)"
+    check_gcloud
+    fetch_release "$POSITIONAL"
+    deploy_job "$PARAMS_STATE"           # the same environment (settings) as installed; only the code changes
+    save_state
+    if $DRY_RUN; then log_dry_run_end; return 0; fi
+    log_info "upgraded to $RELEASE"
+}
+
+cmd_set_key() {
+    local provider="$POSITIONAL"
+    [[ "$provider" =~ ^(anthropic|openai)$ ]] || usage_error "set-key needs the provider: anthropic or openai"
+    load_state
+    provider_on "$provider" || die "$provider is not turned on in this install"
+    local key
+    key="$(read_key "$provider")"
+    WORKDIR="$(mktemp -d)"
+    need_tool gcloud
+    store_key "$provider" "$key"
+}
+
+cmd_run_now() {
+    load_state
+    need_tool gcloud
+    # No argument: the job runs today's plan, exactly as the daily schedule starts it.
+    mutate run jobs execute "$(job_name)" --region "$REGION" --async > /dev/null \
+        || die "could not start a run of the job $(job_name)"
+    if $DRY_RUN; then log_dry_run_end; return 0; fi
+    log_info "run started; see ./setup-ai-exporter-gcp.sh status --stack $STACK in a few minutes"
+}
+
+cmd_status() {
+    load_state
+    need_tool gcloud
+    echo "job:      $(job_name) in $REGION, project $PROJECT"
+    echo "release:  $RELEASE"
+    echo "files:    gs://$OUTPUT_BUCKET/$OUTPUT_PREFIX/"
+    echo "last executions:"
+    query run jobs executions list --job "$(job_name)" --region "$REGION" --limit 3 \
+        --format='table(name,status.completionTime,status.succeededCount,status.failedCount)' 2>/dev/null || true
+    local runs latest names name
+    runs="$(query storage ls "gs://$OUTPUT_BUCKET/$OUTPUT_PREFIX/_runs/" 2>/dev/null || true)"
+    latest="$(printf '%s\n' "$runs" | grep '/$' | sort | tail -n 1 || true)"
+    if [ -z "$latest" ]; then echo "last run: none yet"; return 0; fi
+    echo "last run: ${latest%/}"
+    # A run writes one log per provider-month: show them all, so a failure is never hidden behind a newer success.
+    names="$(query storage ls "$latest" 2>/dev/null | grep '\.json$' || true)"
+    for name in $names; do
+        echo "--- ${name##*/}"
+        query storage cat "$name" 2>/dev/null || true
+        echo
+    done
+}
+
+cmd_uninstall() {
+    load_state
+    need_tool gcloud
+    WORKDIR="$(mktemp -d)"
+    local what="the exporter stack $STACK in project $PROJECT" answer p
+    $DELETE_DATA && what="$what AND the bucket $OUTPUT_BUCKET with every FOCUS file (this cannot be undone)"
+    if ! $ASSUME_YES; then
+        [ -t 0 ] || die "uninstall deletes $what: confirm by running it in a terminal, or add --yes"
+        read -r -p "Delete $what? Type yes: " answer
+        [ "$answer" = "yes" ] || die "not deleted"
+    fi
+    log_step "deleting stack $STACK"
+    mutate scheduler jobs delete "$(scheduler_job)" --location "$REGION" > /dev/null 2>&1 || true
+    mutate run jobs delete "$(job_name)" --region "$REGION" > /dev/null 2>&1 || true
+    if $DRY_RUN; then
+        log_done "" "delete the failed-run alert"
+    else
+        if [ -n "$POLICY" ] && ! monitoring DELETE "${POLICY#projects/*/}" > /dev/null 2>&1; then
+            log_warn "the alert policy $POLICY could not be deleted; delete it in Cloud Monitoring"
+        fi
+        if [ -n "$CHANNEL" ] && ! monitoring DELETE "${CHANNEL#projects/*/}" > /dev/null 2>&1; then
+            log_warn "the notification channel $CHANNEL could not be deleted; delete it in Cloud Monitoring"
+        fi
+    fi
+    for p in anthropic openai; do
+        if provider_on "$p"; then   # only a secret this install created
+            if [ "$(secret_owner "$(secret_id "$p")")" = "$STACK" ]; then
+                mutate secrets delete "$(secret_id "$p")" > /dev/null 2>&1 || true
+            else
+                log_warn "the secret $(secret_id "$p") is not this install's (label managed-by); left as it is"
+            fi
+        fi
+    done
+    if $DELETE_DATA; then
+        mutate storage rm --recursive "gs://$OUTPUT_BUCKET" > /dev/null || die "could not delete the bucket $OUTPUT_BUCKET"
+    else
+        mutate storage buckets remove-iam-policy-binding "gs://$OUTPUT_BUCKET" --member "serviceAccount:$(job_sa)" \
+            --role roles/storage.objectAdmin > /dev/null 2>&1 || true
+        log_info "the bucket $OUTPUT_BUCKET and its FOCUS files are kept, readable as before by CloudPi (delete them with --delete-data)"
+    fi
+    mutate iam service-accounts delete "$(job_sa)" > /dev/null 2>&1 || true
+    mutate iam service-accounts delete "$(scheduler_sa)" > /dev/null 2>&1 || true
+    log_info "the job's images in Artifact Registry (repository cloud-run-source-deploy) are kept; delete them there if no longer needed"
+    $DRY_RUN || rm -f "$STATE_FILE" "$PARAMS_STATE"
+}
+
+main() {
+    local cmd="${1:-}"
+    [ $# -eq 0 ] || shift
+    case "$cmd" in
+        -h|--help|help) usage; exit 0 ;;
+        install|upgrade|set-key|run-now|status|uninstall) ;;
+        add-gateway-source|set-gateway-source|remove-gateway-source|add-account-map|list-gateway-sources)
+            die "gateway sources are not available on GCP yet: they come in a later release (spec 147 Task 26a)" ;;
+        "") usage; exit 2 ;;
+        *) usage_error "unknown command '$cmd'" ;;
+    esac
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --release) need_value "$@"; RELEASE="$2"; shift 2 ;;
+            --org-id) need_value "$@"; ORG_ID="$2"; shift 2 ;;
+            --region) need_value "$@"; REGION="$2"; shift 2 ;;
+            --project) need_value "$@"; PROJECT="$2"; shift 2 ;;
+            --providers) need_value "$@"; PROVIDERS="$2"; shift 2 ;;
+            --stack) need_value "$@"; STACK="$2"; shift 2 ;;
+            --backfill-months) need_value "$@"; BACKFILL="$2"; shift 2 ;;
+            --requester-mode) need_value "$@"; REQUESTER_MODE="$2"; shift 2 ;;
+            --schedule) need_value "$@"; SCHEDULE="$2"; shift 2 ;;
+            --alarm-email) need_value "$@"; ALARM_EMAIL="$2"; shift 2 ;;
+            --output-bucket) need_value "$@"; OUTPUT_BUCKET="$2"; shift 2 ;;
+            --output-prefix) need_value "$@"; OUTPUT_PREFIX="$2"; shift 2 ;;
+            --cloudpi-service-account) need_value "$@"; CLOUDPI_SA="$2"; shift 2 ;;
+            --expect-sha256) need_value "$@"; EXPECT_SHA="$2"; shift 2 ;;
+            --dry-run) DRY_RUN=true; shift ;;
+            --yes) ASSUME_YES=true; shift ;;
+            --delete-data) DELETE_DATA=true; shift ;;
+            -h|--help) usage; exit 0 ;;
+            -*) usage_error "unknown option '$1'" ;;
+            *) [ -z "$POSITIONAL" ] || usage_error "unexpected argument '$1'"; POSITIONAL="$1"; shift ;;
+        esac
+    done
+    # A GCP service account id is 6-30 characters: <stack>-sched must fit.
+    check_value --stack "$STACK" '^[a-z][a-z0-9-]{0,22}[a-z0-9]$' "lowercase letters, digits and '-', at most 24 characters"
+    [ -z "$EXPECT_SHA" ] || check_value --expect-sha256 "$EXPECT_SHA" '^[0-9a-f]{64}$' "a SHA-256 (64 lowercase hex characters)"
+    local base="${AI_EXPORTER_STATE_DIR:-$SCRIPT_DIR}/.cloudpi-ai-exporter-gcp.$STACK"
+    STATE_FILE="$base.state"; PARAMS_STATE="$base.params.state"
+    case "$cmd" in
+        install) cmd_install ;;
+        upgrade) cmd_upgrade ;;
+        set-key) cmd_set_key ;;
+        run-now) cmd_run_now ;;
+        status) cmd_status ;;
+        uninstall) cmd_uninstall ;;
+    esac
+}
+
+main "$@"

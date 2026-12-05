@@ -4,7 +4,8 @@ The AI billing exporter collects your **Anthropic (Claude)** and **OpenAI** cost
 **FOCUS 1.5** (the FinOps standard bill format) and writes it to a new private S3 bucket **in your AWS account**.
 It runs as one AWS Lambda; your admin keys stay in your account's Secrets Manager.
 
-On **Azure**, the same exporter runs as an Azure Function: see [Install on Azure](#install-on-azure) below.
+On **Azure**, the same exporter runs as an Azure Function: see [Install on Azure](#install-on-azure) below. On **GCP**,
+it runs as a Cloud Run job: see [Install on GCP](#install-on-gcp).
 
 ## What you need
 
@@ -211,6 +212,40 @@ storage account with the FOCUS files (you and CloudPi can still read them) unles
 Key Vault, and leaves the resource group.
 Gateway sources (cost per team and user) are not available on Azure yet.
 
+## Install on GCP
+
+The same exporter, the same files and the same commands, with `setup-ai-exporter-gcp.sh`. It runs as a **Cloud Run job**
+in your project, built by Cloud Build from the release's source package (no image of ours is pulled from a registry):
+
+| Created | What for |
+|---|---|
+| A GCS bucket (uniform access, public access prevented) | The FOCUS files, at `gs://<bucket>/ai-billing/`; run logs are deleted after 90 days |
+| Secret Manager secrets `<stack>-anthropic-admin-key`, `<stack>-openai-admin-key` | The admin keys; only the job's service account may read them. Each install has its own (installs made before 0.4.0 keep `anthropic-admin-key` / `openai-admin-key`); a secret of that name that the install did not create is refused, never taken over |
+| A Cloud Run job (Python 3.12, no retries, up to 4 hours a run) | Runs the exporter; signs in with its own service account, no key file |
+| Cloud Scheduler job `<stack>-daily` | Starts the job daily at 06:00 UTC, as a second service account that may only start it |
+| A Cloud Monitoring alert | A failed run raises it (and e-mails `--alarm-email` if given) |
+
+**You need:** the `gcloud` CLI signed in (`gcloud auth login`) as an **Owner** of the project, and billing turned on
+(the install enables the Cloud Run, Cloud Build, Artifact Registry, Scheduler, Secret Manager and Monitoring APIs).
+
+```bash
+./setup-ai-exporter-gcp.sh install --release ai-exporter-1.0.0 --org-id 44 --region us-central1     --cloudpi-service-account <CloudPi's reader service account e-mail>
+```
+
+| Option | Meaning |
+|---|---|
+| `--region` | Cloud Run region, for example `us-central1` (the bucket is created there too); it must also offer Cloud Scheduler |
+| `--project` | Project id (default: gcloud's current project) |
+| `--cloudpi-service-account` | CloudPi reads the files with this service account: it gets **Storage Object Viewer** on the bucket only |
+| `--schedule` | Daily run as a 5-field cron, UTC (default `"0 6 * * *"`) |
+| `--output-bucket`, `--output-prefix` | Where the FOCUS files go (default bucket `<stack>-focus-<project>`) |
+
+`--providers`, `--backfill-months`, `--requester-mode`, `--alarm-email`, `--stack` (at most 24 characters),
+`--expect-sha256` and `--dry-run` work as on AWS. Day to day: `status`, `run-now`, `set-key <provider>`,
+`upgrade <tag>` and `uninstall [--delete-data]`. `uninstall` keeps the bucket with the FOCUS files (still readable by
+CloudPi) unless `--delete-data`; the job's built images stay in Artifact Registry (`cloud-run-source-deploy`).
+Gateway sources (cost per team and user) are not available on GCP yet.
+
 ## Troubleshooting
 
 | You see | Do this |
@@ -228,3 +263,6 @@ Gateway sources (cost per team and user) are not available on Azure yet.
 | `no --alarm-email` warning during install | Failed runs raise a CloudWatch alarm that tells nobody: pass `--alarm-email <address>` |
 | `the Azure CLI is version ...; 2.64.0 or newer is needed` | Update the Azure CLI: `az upgrade` |
 | `waiting for the Key Vault permission to take effect` (Azure) | Normal on a new install: the new role reaches Key Vault within a few minutes |
+| `the job deploy failed: see Cloud Build's history` (GCP) | In newer projects the build runs as the Compute Engine default service account (`<project-number>-compute@developer.gserviceaccount.com`): grant it `roles/cloudbuild.builds.builder` and run the same command again. Billing must be on |
+| `waiting for the new service account to reach IAM` (GCP) | Normal right after a new install: IAM takes up to a minute to see a new service account |
+| `Cloud Monitoring answered: ...` during a GCP install | Google's reason for refusing the alert, usually an API still being enabled: run the install again in a minute |
