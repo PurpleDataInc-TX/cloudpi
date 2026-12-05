@@ -512,6 +512,32 @@ t_a_langfuse_connection_moved_to_the_other_provider_loses_its_old_account_map_en
   expect "entry gone" ! grep -q '"connection":"openai-acme"' "$AI_EXPORTER_STATE"
 }
 
+# ---------- review 2026-12-04 ----------
+
+t_running_the_install_again_with_the_region_from_aws_configure() {
+  unset AWS_REGION                                        # the region comes from `aws configure`
+  install_ok
+  expect "first install ($OUT)" [ "$CODE" -eq 0 ] && : > "$FAKE_AWS_LOG" &&
+  install_ok
+  expect "the same install again ($OUT)" [ "$CODE" -eq 0 ] && expect "not taken for another region" ! grep -q "already installed in region" <<< "$OUT" &&
+  expect "deployed" log_has "cloudformation deploy"
+}
+
+t_projects_on_one_source_and_keys_on_another_are_refused() {
+  install_ok && add_gw --openai-projects proj_1
+  run add-gateway-source --name keys-gw --type litellm --bucket other-logs --prefix ai --openai-keys key_in_proj_1
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says same kind of scope" grep -q "same kind of scope" <<< "$OUT"
+}
+
+t_the_same_account_map_entry_twice_changes_nothing() {
+  install_ok && add_gw --openai-projects proj_a
+  run add-account-map --source litellm-prod --provider openai --account proj_a --model-id dep-a
+  expect "added ($OUT)" [ "$CODE" -eq 0 ] && : > "$FAKE_AWS_LOG" &&
+  run add-account-map --source litellm-prod --provider openai --account proj_a --model-id dep-a
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "says already there" grep -q "already there" <<< "$OUT" &&
+  expect "no stack update" ! log_has "update-stack" && expect "one entry" [ "$(grep -c '^GW_MAP=' "$AI_EXPORTER_STATE")" -eq 1 ]
+}
+
 TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
 for t in $TESTS; do
   if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi

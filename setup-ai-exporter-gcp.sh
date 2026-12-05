@@ -40,7 +40,7 @@ STACK="cloudpi-ai-exporter" PROJECT="" REGION="" RELEASE="" ORG_ID="" PROVIDERS=
 REQUESTER_MODE="full" SCHEDULE="0 6 * * *" ALARM_EMAIL="" OUTPUT_BUCKET="" OUTPUT_PREFIX="ai-billing" CLOUDPI_SA=""
 POSITIONAL="" EXPECT_SHA="" SOURCE_PATH="" SOURCE_SHA="" WORKDIR="" ACCOUNT=""
 ANTHROPIC_KEY="" OPENAI_KEY=""
-SECRET_IDS_anthropic="anthropic-admin-key" SECRET_IDS_openai="openai-admin-key"
+SECRET_anthropic="" SECRET_openai=""   # the stack's Secret Manager secrets (resolve_secret_ids)
 trap '[ -z "$WORKDIR" ] || rm -rf "$WORKDIR"' EXIT
 
 log_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
@@ -51,7 +51,8 @@ log_done() {  # log_done <what was done> <what a dry run would do>: a dry run ne
     if $DRY_RUN; then [ -z "$2" ] || echo "  (dry run) would $2"; else [ -z "$1" ] || log_info "$1"; fi
 }
 log_dry_run_end() { log_info "dry run finished: nothing was changed. Run the same command without --dry-run to apply it."; }
-die() { log_error "$1"; exit 1; }
+ON_FAIL=""   # a function to undo a half-done change before exiting (review 2026-12-04)
+die() { log_error "$1"; if [ -n "$ON_FAIL" ]; then local undo="$ON_FAIL"; ON_FAIL=""; "$undo"; fi; exit 1; }
 usage_error() { log_error "$1"; echo "Run ./setup-ai-exporter-gcp.sh --help for the options." >&2; exit 2; }
 
 # Every gcloud call names the project (never the CLI's changing default). Reads change nothing and always run;
@@ -177,7 +178,25 @@ gc_path() {  # a path gcloud can open: on Windows (Git Bash) gcloud is a Windows
     if command -v cygpath > /dev/null 2>&1; then cygpath -m "$1"; else echo "$1"; fi
 }
 provider_on() { [[ ",$PROVIDERS," == *",$1,"* ]]; }
-secret_id() { local v="SECRET_IDS_$1"; echo "${!v}"; }
+secret_id() { local v="SECRET_$1"; echo "${!v}"; }
+resolve_secret_ids() {  # each stack has its own secrets (review 2026-12-04: one shared name let a second stack
+    # overwrite the first one's keys and an uninstall delete them). The name saved at install is kept; an install
+    # made before per-stack names keeps the shared name it uses; a new install names them after the stack.
+    local p saved
+    for p in anthropic openai; do
+        saved="$(state_get "SECRET_$p")"
+        if [ -n "$saved" ]; then printf -v "SECRET_$p" '%s' "$saved"
+        elif [ -f "$STATE_FILE" ]; then printf -v "SECRET_$p" '%s' "$p-admin-key"
+        else printf -v "SECRET_$p" '%s' "${STACK}-$p-admin-key"; fi
+    done
+}
+secret_owner() { query secrets describe "$1" --format='value(labels.managed-by)' 2>/dev/null; }   # exit 1: no secret
+require_own_secret() {  # require_own_secret <id>: refuse a secret this install did not create
+    local owner
+    if owner="$(secret_owner "$1")" && [ "$owner" != "$STACK" ]; then
+        die "a secret named $1 already exists in project $PROJECT and is not this install's (label managed-by: ${owner:-none}); use another --stack name, or remove that secret"
+    fi
+}
 
 # Names, all from the stack (a GCP service account id is at most 30 characters)
 job_name() { echo "$STACK"; }
@@ -323,6 +342,7 @@ store_key() {  # store_key <provider> <key>: a new secret version, through a pri
     local provider="$1" key="$2" id tmp
     [ -n "$key" ] || die "refusing to store an empty $provider admin key"
     id="$(secret_id "$provider")"
+    require_own_secret "$id"
     if $DRY_RUN; then log_done "" "store the $provider admin key as a new version of secret $id"; return 0; fi
     tmp="$(private_file ai-exporter-key)"
     printf '%s' "$key" > "$tmp"
@@ -334,6 +354,7 @@ store_key() {  # store_key <provider> <key>: a new secret version, through a pri
 
 ensure_secret() {  # ensure_secret <provider>: the secret, readable by the job's service account only
     local id; id="$(secret_id "$1")"
+    require_own_secret "$id"
     if ! query secrets describe "$id" --format='value(name)' > /dev/null 2>&1; then
         mutate secrets create "$id" --replication-policy automatic --labels "managed-by=$STACK" > /dev/null
         log_done "secret $id created" "create the secret $id"
@@ -444,7 +465,7 @@ save_state() {  # ids and names only, never a key
     (umask 077; printf '%s\n' "STACK=$STACK" "PROJECT=$PROJECT" "REGION=$REGION" "RELEASE=$RELEASE" "ORG_ID=$ORG_ID" \
         "PROVIDERS=$PROVIDERS" "OUTPUT_BUCKET=$OUTPUT_BUCKET" "OUTPUT_PREFIX=$OUTPUT_PREFIX" "SCHEDULE=$SCHEDULE" \
         "BACKFILL=$BACKFILL" "REQUESTER_MODE=$REQUESTER_MODE" \
-        "ALERT_POLICY=$POLICY" "ALERT_CHANNEL=$CHANNEL" > "$STATE_FILE")
+        "ALERT_POLICY=$POLICY" "ALERT_CHANNEL=$CHANNEL" "SECRET_anthropic=$SECRET_anthropic" "SECRET_openai=$SECRET_openai" > "$STATE_FILE")
 }
 state_get() { if [ -f "$STATE_FILE" ]; then sed -n "s/^$1=//p" "$STATE_FILE" | head -n 1; fi; }
 load_state() {
@@ -455,6 +476,7 @@ load_state() {
     PROVIDERS="$(state_get PROVIDERS)"; OUTPUT_BUCKET="$(state_get OUTPUT_BUCKET)"; OUTPUT_PREFIX="$(state_get OUTPUT_PREFIX)"
     SCHEDULE="$(state_get SCHEDULE)"; POLICY="$(state_get ALERT_POLICY)"; CHANNEL="$(state_get ALERT_CHANNEL)"
     BACKFILL="$(state_get BACKFILL)"; REQUESTER_MODE="$(state_get REQUESTER_MODE)"
+    resolve_secret_ids
 }
 
 # -- gateway sources (spec 147 Task 26a) -----------------------------------------------------------------------------
@@ -525,7 +547,9 @@ gw_scope_json() {  # gw_scope_json <provider> <rule>
 gw_overlaps() {  # gw_overlaps <rule a> <rule b>: true when two scopes of one provider share a bill line
     local a="$1" b="$2" x
     [ "$a" = "all" ] || [ "$b" = "all" ] && return 0
-    [ "${a%%:*}" = "${b%%:*}" ] || return 1
+    # workspaces / projects on one source and API keys on another can't be told apart: a key may belong to that
+    # workspace or project, and the bill line would then be split twice (review, 2026-12-04). So they count as overlapping.
+    [ "${a%%:*}" = "${b%%:*}" ] || return 0
     local IFS=','
     for x in ${a#*:}; do [[ ",${b#*:}," == *",$x,"* ]] && return 0; done
     return 1
@@ -557,6 +581,11 @@ gw_grant() {  # gw_grant <bucket>: the job may read that bucket's objects
         --role roles/storage.objectViewer \
         || die "could not let the job read the bucket $1: you need permission to change its IAM policy (Storage Admin on it)"
     log_done "the job may read gs://$1 (Storage Object Viewer)" "let the job read gs://$1 (Storage Object Viewer)"
+}
+
+gw_undo_grant() {  # the settings were not changed: remove the read access just given (no saved state records it)
+    log_warn "the settings were not changed: removing the read access just given to gs://$GW_UNDO"
+    gw_revoke "$GW_UNDO"
 }
 
 gw_revoke() {  # gw_revoke <bucket>: remove that read access again
@@ -649,7 +678,7 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
             local mine; [ "$p" = anthropic ] && mine="$ant" || mine="$oai"
             other="$(gw_get "$new" "GW_SCOPE_${name}_$p")"
             [ -z "$mine" ] || [ -z "$other" ] || ! gw_overlaps "$mine" "$other" \
-                || die "the $p scope of $GW_NAME would overlap the gateway source $name: a bill line may be split by one gateway only"
+                || die "the $p scope of $GW_NAME would overlap the gateway source $name: a bill line may be split by one gateway only (two sources of one provider also need the same kind of scope: workspaces / projects, or API keys)"
         done
     done
     local scope="" json
@@ -663,8 +692,10 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
       [ -z "$ant" ] || echo "GW_SCOPE_${GW_NAME}_anthropic=$ant"
       [ -z "$oai" ] || echo "GW_SCOPE_${GW_NAME}_openai=$oai"; } >> "$new"
     gw_grant "$GW_BUCKET"                # first, so the first run with the new settings may already read
+    if ! gw_bucket_used "$GW_STATE" "$GW_BUCKET" 2>/dev/null; then GW_UNDO="$GW_BUCKET"; ON_FAIL=gw_undo_grant; fi
     local done_word="added"; [ "$mode" = add ] || done_word="changed"
     gw_commit "$new" "gateway source $GW_NAME $done_word" "$mode the gateway source $GW_NAME"
+    ON_FAIL=""
     if [ -n "$old_bucket" ] && [ "$old_bucket" != "$GW_BUCKET" ] && ! gw_bucket_used "$new" "$old_bucket"; then
         gw_revoke "$old_bucket"
     fi
@@ -708,9 +739,14 @@ cmd_add_account_map() {
         done
         [ -n "$match" ] || usage_error "give what to match: --model-id, --api-base and/or --key-alias"
     fi
+    local entry="GW_MAP={\"source\":\"$MAP_SOURCE\",\"provider\":\"$MAP_PROVIDER\",\"account\":\"$MAP_ACCOUNT\",\"match\":{$match}}"
+    if [ -f "$GW_STATE" ] && grep -qxF -- "$entry" "$GW_STATE"; then
+        log_info "this account map entry is already there; nothing to change"
+        return 0
+    fi
     gw_prepare
     local new; new="$(private_file ai-exporter-state)"; cat "$GW_STATE" > "$new"
-    echo "GW_MAP={\"source\":\"$MAP_SOURCE\",\"provider\":\"$MAP_PROVIDER\",\"account\":\"$MAP_ACCOUNT\",\"match\":{$match}}" >> "$new"
+    echo "$entry" >> "$new"
     gw_commit "$new" "account map entry added for $MAP_SOURCE" "add an account map entry for $MAP_SOURCE"
     gw_finish
 }
@@ -758,6 +794,7 @@ cmd_install() {
         [ "$(state_get PROJECT)" = "$PROJECT" ] || die "the stack $STACK is already installed in project $(state_get PROJECT): use --stack <another name> for a second install"
         POLICY="$(state_get ALERT_POLICY)"; CHANNEL="$(state_get ALERT_CHANNEL)"
     fi
+    resolve_secret_ids
     fetch_release "$RELEASE"
     log_step "enabling the APIs the exporter needs"
     mutate services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com \
@@ -871,7 +908,13 @@ cmd_uninstall() {
         fi
     fi
     for p in anthropic openai; do
-        if provider_on "$p"; then mutate secrets delete "$(secret_id "$p")" > /dev/null 2>&1 || true; fi
+        if provider_on "$p"; then   # only a secret this install created
+            if [ "$(secret_owner "$(secret_id "$p")")" = "$STACK" ]; then
+                mutate secrets delete "$(secret_id "$p")" > /dev/null 2>&1 || true
+            else
+                log_warn "the secret $(secret_id "$p") is not this install's (label managed-by); left as it is"
+            fi
+        fi
     done
     if $DELETE_DATA; then
         mutate storage rm --recursive "gs://$OUTPUT_BUCKET" > /dev/null || die "could not delete the bucket $OUTPUT_BUCKET"
