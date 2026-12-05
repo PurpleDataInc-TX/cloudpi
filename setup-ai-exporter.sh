@@ -357,7 +357,9 @@ gw_scope_json() {  # gw_scope_json <provider> <rule>
 gw_overlaps() {  # gw_overlaps <rule a> <rule b>: true when two scopes of one provider share a bill line
     local a="$1" b="$2" x
     [ "$a" = "all" ] || [ "$b" = "all" ] && return 0
-    [ "${a%%:*}" = "${b%%:*}" ] || return 1
+    # workspaces / projects on one source and API keys on another can't be told apart: a key may belong to that
+    # workspace or project, and the bill line would then be split twice (review, 2026-12-04). So they count as overlapping.
+    [ "${a%%:*}" = "${b%%:*}" ] || return 0
     local IFS=','
     for x in ${a#*:}; do [[ ",${b#*:}," == *",$x,"* ]] && return 0; done
     return 1
@@ -466,7 +468,7 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
             local mine; [ "$p" = anthropic ] && mine="$ant" || mine="$oai"
             other="$(gw_get "$new" "GW_SCOPE_${name}_$p")"
             [ -z "$mine" ] || [ -z "$other" ] || ! gw_overlaps "$mine" "$other" \
-                || die "the $p scope of $GW_NAME would overlap the gateway source $name: a bill line may be split by one gateway only"
+                || die "the $p scope of $GW_NAME would overlap the gateway source $name: a bill line may be split by one gateway only (two sources of one provider also need the same kind of scope: workspaces / projects, or API keys)"
         done
     done
     local scope="" json
@@ -509,10 +511,15 @@ cmd_add_account_map() {
         match+="${match:+,}\"${v%%:*}\":\"$(json_escape "${v#*:}")\""
     done
     [ -n "$match" ] || usage_error "give what to match: --model-id, --api-base and/or --key-alias"
+    local entry="GW_MAP={\"source\":\"$MAP_SOURCE\",\"provider\":\"$MAP_PROVIDER\",\"account\":\"$MAP_ACCOUNT\",\"match\":{$match}}"
+    if grep -qxF -- "$entry" "$STATE_FILE"; then
+        log_info "this account map entry is already there; nothing to change"
+        return 0
+    fi
     need_tool aws
     WORKDIR="$(mktemp -d)"
     local new; new="$(private_file ai-exporter-state)"; cat "$STATE_FILE" > "$new"
-    echo "GW_MAP={\"source\":\"$MAP_SOURCE\",\"provider\":\"$MAP_PROVIDER\",\"account\":\"$MAP_ACCOUNT\",\"match\":{$match}}" >> "$new"
+    echo "$entry" >> "$new"
     gw_commit "$new" "account map entry added for $MAP_SOURCE" "add an account map entry for $MAP_SOURCE"
 }
 
@@ -549,8 +556,12 @@ cmd_install() {
     [ -z "$CLOUDPI_ACCOUNT" ] || check_value --cloudpi-account-id "$CLOUDPI_ACCOUNT" '^[0-9]{12}$' "a 12-digit AWS account id"
     [ -z "$CLOUDPI_ACCOUNT" ] || [ -n "$CLOUDPI_EXTERNAL_ID" ] || usage_error "--cloudpi-external-id is required with --cloudpi-account-id"
     if [ -f "$STATE_FILE" ]; then
+        # the region as check_aws_identity will resolve it (--region / AWS_REGION, else the AWS CLI's), so running the
+        # install again with the region from `aws configure` is not taken for another region (review, 2026-12-04)
+        [ -n "$REGION" ] || REGION="$(aws configure get region 2>/dev/null || true)"
         local saved_region; saved_region="$(state_get REGION)"
-        [ "$saved_region" = "$REGION" ] || die "the stack $STACK is already installed in region $saved_region: use --stack <another name> for a second install in $REGION"
+        [ -z "$REGION" ] || [ "$saved_region" = "$REGION" ] \
+            || die "the stack $STACK is already installed in region $saved_region: use --stack <another name> for a second install in $REGION"
     fi
     need_tool aws; need_tool curl
     if [ -z "$ALARM_EMAIL" ]; then
