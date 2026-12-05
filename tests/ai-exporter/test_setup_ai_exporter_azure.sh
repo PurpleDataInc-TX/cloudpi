@@ -558,6 +558,15 @@ t_a_langfuse_account_map_names_one_of_its_connections() {
   expect "wrong provider refused" [ "$CODE" -ne 0 ]
 }
 
+t_a_langfuse_connection_moved_to_the_other_provider_loses_its_old_account_map_entry() {  # review 2026-12-04
+  install_ok && add_lf --connection openai-acme=openai
+  run add-account-map --source langfuse-prod --provider openai --account proj_1 --connection openai-acme
+  expect "map added ($OUT)" [ "$CODE" -eq 0 ] &&
+  run set-gateway-source --name langfuse-prod --type langfuse --storage-account acmellmlogs --container langfuse-export --prefix cloudpi-export/cmproj01 --openai-projects proj_1 --connection openai-acme=anthropic --anthropic-all
+  expect "set ($OUT)" [ "$CODE" -eq 0 ] && expect "warns" grep -q "no longer lists that connection" <<< "$OUT" &&
+  expect "entry gone" ! grep -q '"connection":"openai-acme"' "$(GW_STATE_FILE)"
+}
+
 TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
 for t in $TESTS; do
   if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi

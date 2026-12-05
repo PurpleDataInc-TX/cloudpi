@@ -503,6 +503,15 @@ t_no_alarm_email_is_a_clear_warning() {
   expect "no warning with an address" ! grep -q "nobody is told" <<< "$OUT"
 }
 
+t_a_langfuse_connection_moved_to_the_other_provider_loses_its_old_account_map_entry() {  # review 2026-12-04
+  install_ok && add_lf --connection openai-acme=openai
+  run add-account-map --source langfuse-prod --provider openai --account proj_9xY --connection openai-acme
+  expect "map added ($OUT)" [ "$CODE" -eq 0 ] &&
+  run set-gateway-source --name langfuse-prod --type langfuse --bucket acme-langfuse-export --prefix cloudpi-export/cmproj01 --openai-projects proj_9xY --connection openai-acme=anthropic --anthropic-all
+  expect "set ($OUT)" [ "$CODE" -eq 0 ] && expect "warns" grep -q "no longer lists that connection" <<< "$OUT" &&
+  expect "entry gone" ! grep -q '"connection":"openai-acme"' "$AI_EXPORTER_STATE"
+}
+
 TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
 for t in $TESTS; do
   if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi

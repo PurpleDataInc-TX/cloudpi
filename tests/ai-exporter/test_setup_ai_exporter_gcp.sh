@@ -598,6 +598,27 @@ t_a_build_refused_for_good_stops_with_the_reason() {
   expect "says the build failed" grep -q "the image build failed" <<< "$OUT" && expect "no job" [ ! -f "$D/job" ]
 }
 
+t_a_langfuse_connection_moved_to_the_other_provider_loses_its_old_account_map_entry() {  # review 2026-12-04
+  install_ok; logs_bucket "$LOGS"; add_lf --connection openai-acme=openai
+  run add-account-map --source langfuse-prod --provider openai --account proj_1 --connection openai-acme
+  expect "map added ($OUT)" [ "$CODE" -eq 0 ] &&
+  run set-gateway-source --name langfuse-prod --type langfuse --bucket "$LOGS" --prefix cloudpi-export/cmproj01 --openai-projects proj_1 --connection openai-acme=anthropic --anthropic-all
+  expect "set ($OUT)" [ "$CODE" -eq 0 ] && expect "warns" grep -q "no longer lists that connection" <<< "$OUT" &&
+  expect "entry gone" ! grep -q '"connection":"openai-acme"' "$T/.cloudpi-ai-exporter-gcp.cloudpi-ai-exporter.gateway.state"
+}
+
+t_a_dry_run_install_shows_the_build_command() {
+  install_ok --dry-run
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "shows it" grep -q "(dry run) gcloud builds submit" <<< "$OUT"
+}
+
+t_another_build_permission_error_is_not_retried() {
+  touch "$D/build-perm-denied"
+  install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "at once" ! grep -q "not active yet" <<< "$OUT" &&
+  expect "shows Google's error" grep -q "PERMISSION_DENIED" <<< "$OUT"
+}
+
 TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
 for t in $TESTS; do
   if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi

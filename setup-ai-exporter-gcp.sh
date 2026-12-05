@@ -293,13 +293,18 @@ deploy_job() {  # deploy_job <env file>: build the package with Cloud Build and 
     # (live test 2026-12-04: three fresh installs refused "does not have storage.objects.get" on the build source).
     # Only that refusal is retried; any other failure stops at once.
     local attempt out
-    for attempt in 1 2 3 4 5 6 7 8; do
+    if $DRY_RUN; then   # show the command (the loop below captures its output)
+        mutate builds submit "$(gc_path "$src")" --tag "$image" --region "$REGION" --billing-project "$PROJECT"             --service-account "projects/$PROJECT/serviceAccounts/$(build_sa)" --default-buckets-behavior regional-user-owned-bucket
+        attempt=done
+    fi
+    [ "$attempt" = done ] || for attempt in 1 2 3 4 5 6 7 8; do
         if out="$(mutate builds submit "$(gc_path "$src")" --tag "$image" --region "$REGION" --billing-project "$PROJECT" \
             --service-account "projects/$PROJECT/serviceAccounts/$(build_sa)" \
             --default-buckets-behavior regional-user-owned-bucket 2>&1 > /dev/null)"; then
             break
         fi
-        if [[ "$out" == *"does not have storage.objects.get"* || "$out" == *"PERMISSION_DENIED"* ]] && [ "$attempt" -lt 8 ]; then
+        # only the new build account's missing role is waited for; any other refusal is a real error, shown at once
+        if [[ "$out" == *"does not have storage.objects.get access"* ]] && [ "$attempt" -lt 8 ]; then
             log_info "the build account's new role is not active yet (Google applies new roles within a few minutes); trying again in ${BUILD_RETRY_WAIT}s"
             sleep "$BUILD_RETRY_WAIT"
             continue
@@ -624,6 +629,21 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
     old_bucket="$(gw_get "$GW_STATE" "GW_BUCKET_$GW_NAME")"
     new="$(private_file ai-exporter-state)"; [ ! -f "$GW_STATE" ] || cat "$GW_STATE" > "$new"
     gw_drop "$new" "$GW_NAME" keep-map   # changing a source keeps its account map; remove-gateway-source drops it
+    if [ "$GW_TYPE" = langfuse ]; then   # keep only the account-map entries of connections still listed, under the same provider (review 2026-12-04)
+        local line conn prov kept; kept="$(private_file ai-exporter-state)"
+        while IFS= read -r line || [ -n "$line" ]; do
+            if [[ "$line" == "GW_MAP={\"source\":\"$GW_NAME\","* ]]; then
+                conn="$(printf '%s' "$line" | sed -n 's/.*"connection":"\([^"]*\)".*/\1/p')"
+                prov="$(printf '%s' "$line" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')"
+                if [[ ",$GW_CONNECTIONS," != *",$conn=$prov,"* ]]; then
+                    log_warn "the account map entry for connection $conn ($prov) is removed: $GW_NAME no longer lists that connection under $prov"
+                    continue
+                fi
+            fi
+            printf '%s\n' "$line"
+        done < "$new" > "$kept"
+        cat "$kept" > "$new"
+    fi
     for name in $(gw_names "$new"); do
         for p in anthropic openai; do
             local mine; [ "$p" = anthropic ] && mine="$ant" || mine="$oai"

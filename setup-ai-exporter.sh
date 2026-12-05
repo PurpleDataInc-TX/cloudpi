@@ -509,6 +509,21 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
     WORKDIR="$(mktemp -d)"
     local new name other; new="$(private_file ai-exporter-state)"; cat "$STATE_FILE" > "$new"
     gw_drop "$new" "$GW_NAME" keep-map   # changing a source keeps its account map; remove-gateway-source drops it
+    if [ "$GW_TYPE" = langfuse ]; then   # keep only the account-map entries of connections still listed, under the same provider (review 2026-12-04)
+        local line conn prov kept; kept="$(private_file ai-exporter-state)"
+        while IFS= read -r line || [ -n "$line" ]; do
+            if [[ "$line" == "GW_MAP={\"source\":\"$GW_NAME\","* ]]; then
+                conn="$(printf '%s' "$line" | sed -n 's/.*"connection":"\([^"]*\)".*/\1/p')"
+                prov="$(printf '%s' "$line" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')"
+                if [[ ",$GW_CONNECTIONS," != *",$conn=$prov,"* ]]; then
+                    log_warn "the account map entry for connection $conn ($prov) is removed: $GW_NAME no longer lists that connection under $prov"
+                    continue
+                fi
+            fi
+            printf '%s\n' "$line"
+        done < "$new" > "$kept"
+        cat "$kept" > "$new"
+    fi
     for name in $(gw_names "$new"); do
         for p in anthropic openai; do
             local mine; [ "$p" = anthropic ] && mine="$ant" || mine="$oai"

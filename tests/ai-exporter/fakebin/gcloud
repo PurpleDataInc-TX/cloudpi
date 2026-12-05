@@ -48,6 +48,7 @@ case "$args" in
       n="$(cat "$D/build-denied")"; [ "$n" -gt 1 ] && echo $((n - 1)) > "$D/build-denied" || : > "$D/build-denied"
       echo "ERROR: (gcloud.builds.submit) INVALID_ARGUMENT: could not resolve source: googleapi: Error 403: x-build@p.iam.gserviceaccount.com does not have storage.objects.get access to the Google Cloud Storage object." >&2; exit 1
     fi
+    [ -f "$D/build-perm-denied" ] && { echo "ERROR: (gcloud.builds.submit) PERMISSION_DENIED: caller does not have permission to act as service account x-build" >&2; exit 1; }
     [ -f "$D/deploy-fails" ] && { echo "ERROR: (gcloud.builds.submit) build failed; check build logs for details" >&2; exit 1; }
     ls -A "$3" > "$D/deployed-source"; arg_after --tag "$@" > "$D/built-image" ;;
   "artifacts repositories describe"*) [ -f "$D/repo" ] || exit 1; echo "cloud-run-source-deploy" ;;
