@@ -604,7 +604,8 @@ t_a_langfuse_connection_moved_to_the_other_provider_loses_its_old_account_map_en
   expect "map added ($OUT)" [ "$CODE" -eq 0 ] &&
   run set-gateway-source --name langfuse-prod --type langfuse --bucket "$LOGS" --prefix cloudpi-export/cmproj01 --openai-projects proj_1 --connection openai-acme=anthropic --anthropic-all
   expect "set ($OUT)" [ "$CODE" -eq 0 ] && expect "warns" grep -q "no longer lists that connection" <<< "$OUT" &&
-  expect "entry gone" ! grep -q '"connection":"openai-acme"' "$T/.cloudpi-ai-exporter-gcp.cloudpi-ai-exporter.gateway.state"
+  expect "entry gone" ! grep -q '"connection":"openai-acme"' "$T/.cloudpi-ai-exporter-gcp.cloudpi-ai-exporter.gateway.state" &&
+  expect "no message written into the state" ! grep -q "WARN\|no longer lists" "$T/.cloudpi-ai-exporter-gcp.cloudpi-ai-exporter.gateway.state"
 }
 
 t_a_dry_run_install_shows_the_build_command() {

@@ -518,7 +518,7 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
                 conn="$(printf '%s' "$line" | sed -n 's/.*"connection":"\([^"]*\)".*/\1/p')"
                 prov="$(printf '%s' "$line" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')"
                 if [[ ",$GW_CONNECTIONS," != *",$conn=$prov,"* ]]; then
-                    log_warn "the account map entry for connection $conn ($prov) is removed: $GW_NAME no longer lists that connection under $prov"
+                    log_warn "the account map entry for connection $conn ($prov) is removed: $GW_NAME no longer lists that connection under $prov" >&2   # not into the state file being written
                     continue
                 fi
             fi

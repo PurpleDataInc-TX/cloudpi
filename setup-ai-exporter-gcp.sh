@@ -311,7 +311,7 @@ deploy_job() {  # deploy_job <env file>: build the package with Cloud Build and 
     # A build account created moments ago may not have its role yet: Google applies a new role within a few minutes
     # (live test 2026-12-04: three fresh installs refused "does not have storage.objects.get" on the build source).
     # Only that refusal is retried; any other failure stops at once.
-    local attempt out
+    local attempt="" out
     if $DRY_RUN; then   # show the command (the loop below captures its output)
         mutate builds submit "$(gc_path "$src")" --tag "$image" --region "$REGION" --billing-project "$PROJECT"             --service-account "projects/$PROJECT/serviceAccounts/$(build_sa)" --default-buckets-behavior regional-user-owned-bucket
         attempt=done
@@ -665,7 +665,7 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
                 conn="$(printf '%s' "$line" | sed -n 's/.*"connection":"\([^"]*\)".*/\1/p')"
                 prov="$(printf '%s' "$line" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')"
                 if [[ ",$GW_CONNECTIONS," != *",$conn=$prov,"* ]]; then
-                    log_warn "the account map entry for connection $conn ($prov) is removed: $GW_NAME no longer lists that connection under $prov"
+                    log_warn "the account map entry for connection $conn ($prov) is removed: $GW_NAME no longer lists that connection under $prov" >&2   # not into the state file being written
                     continue
                 fi
             fi
