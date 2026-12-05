@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# A stand-in for the Azure CLI used by test_setup_ai_exporter_azure.sh. It records every call in $FAKE_AZ_LOG and
+# answers the reads the installer makes from files under $FAKE_AZ_DIR. Nothing real is touched.
+set -u
+echo "az $*" >> "$FAKE_AZ_LOG"
+args="$*"
+arg_after() { local want="$1"; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { echo "${2:-}"; return; }; shift; done; }
+RUN="ai-billing/_runs/20261122T060012Z-3f9a1c2e"
+SUB="11111111-2222-3333-4444-555555555555"
+
+case "$args" in
+  "version"*) echo "${FAKE_AZ_VERSION:-2.67.0}" ;;
+  "account show --query id"*)
+    [ -f "$FAKE_AZ_DIR/signed-out" ] && { echo "ERROR: Please run 'az login' to setup account." >&2; exit 1; }
+    echo "$SUB" ;;
+  "account show --query user.name"*)
+    if [ -f "$FAKE_AZ_DIR/mi" ]; then echo "systemAssignedIdentity"
+    elif [ -f "$FAKE_AZ_DIR/sp" ]; then echo "aaaaaaaa-0000-0000-0000-000000000001"; else echo "installer@contoso.example"; fi ;;
+  "account show --query user.type"*) { [ -f "$FAKE_AZ_DIR/sp" ] || [ -f "$FAKE_AZ_DIR/mi" ]; } && echo "servicePrincipal" || echo "user" ;;
+  "ad signed-in-user show"*) echo "99999999-8888-7777-6666-555555555555" ;;
+  "ad sp show"*) echo "12121212-3434-5656-7878-909090909090" ;;
+  "group exists"*) [ -f "$FAKE_AZ_DIR/rg" ] && echo "true" || echo "false" ;;
+  "group create"*) touch "$FAKE_AZ_DIR/rg" ;;
+  "group show"*) echo "westeurope" ;;
+  "stack group create"*)
+    src="$(arg_after --parameters "$@")"; src="${src#@}"
+    if grep -q '"uninstalling": {"value": true}' "$src"; then cp "$src" "$FAKE_AZ_DIR/uninstall-params.json"
+    else cp "$src" "$FAKE_AZ_DIR/params.json"; fi
+    [ -f "$FAKE_AZ_DIR/deploy-fails" ] && { echo "ERROR: InvalidTemplateDeployment" >&2; exit 1; }
+    touch "$FAKE_AZ_DIR/stack" ;;
+  "stack group show"*)
+    [ -f "$FAKE_AZ_DIR/stack" ] || { echo "ERROR: (DeploymentStackNotFound)" >&2; exit 3; }
+    case "$(arg_after --query "$@")" in
+      provisioningState) echo "succeeded" ;;
+      outputs.functionAppName.value) echo "cloudpi-ai-exporter-abc123" ;;
+      outputs.hostAccountName.value) echo "aihostabc123" ;;
+      outputs.keyVaultName.value) echo "aiexp-abc123" ;;
+      outputs.queueName.value) echo "ai-exporter-runs" ;;
+      outputs.outputAccountName.value) echo "aifocusabc123" ;;
+      outputs.outputContainer.value) echo "ai-focus" ;;
+      outputs.outputPrefix.value) echo "ai-billing" ;;
+      outputs.anthropicSecretName.value) [ -f "$FAKE_AZ_DIR/no-anthropic" ] && echo "" || echo "anthropic-admin-key" ;;
+      outputs.openAISecretName.value) echo "openai-admin-key" ;;
+      *) echo "None" ;;
+    esac ;;
+  "stack group delete"*) rm -f "$FAKE_AZ_DIR/stack" ;;
+  "keyvault secret set"*)
+    if [ -f "$FAKE_AZ_DIR/kv-forbidden" ] && [ "$(cat "$FAKE_AZ_DIR/kv-forbidden")" -gt 0 ]; then
+      echo $(( $(cat "$FAKE_AZ_DIR/kv-forbidden") - 1 )) > "$FAKE_AZ_DIR/kv-forbidden"
+      echo "ERROR: (Forbidden) Caller is not authorized to perform action on resource." >&2; exit 1
+    fi
+    if [ -f "$FAKE_AZ_DIR/kv-dns" ] && [ "$(cat "$FAKE_AZ_DIR/kv-dns")" -gt 0 ]; then
+      echo $(( $(cat "$FAKE_AZ_DIR/kv-dns") - 1 )) > "$FAKE_AZ_DIR/kv-dns"
+      echo "ERROR: Failed to resolve 'aiexp-abc123.vault.azure.net' ([Errno 11001] getaddrinfo failed)" >&2; exit 1
+    fi
+    [ -f "$FAKE_AZ_DIR/kv-broken" ] && { echo "ERROR: (VaultNotFound) The vault was not found." >&2; exit 1; }
+    name="$(arg_after --name "$@")"; src="$(arg_after --file "$@")"
+    cp "$src" "$FAKE_AZ_DIR/secret-$name"; echo "$src" > "$FAKE_AZ_DIR/last-key-path" ;;
+  "keyvault purge"*) [ -f "$FAKE_AZ_DIR/purge-fails" ] && exit 1; : ;;
+  "functionapp deployment source config-zip"*) arg_after --src "$@" > "$FAKE_AZ_DIR/deployed-zip" ;;
+  "storage message put"*) arg_after --content "$@" > "$FAKE_AZ_DIR/queue-message" ;;
+  "storage blob list"*"sort_by"*) [ -f "$FAKE_AZ_DIR/no-runs" ] || echo "$RUN/openai-2026-11.json" ;;
+  "storage blob list"*) printf '%s\t%s\n' "$RUN/anthropic-2026-11.json" "$RUN/openai-2026-11.json" ;;
+  "storage blob download"*)
+    name="$(arg_after --name "$@")"; out="$(arg_after --file "$@")"
+    case "$name" in
+      *anthropic*) echo '{"status": "failed", "provider": "anthropic", "month": "2026-11"}' > "$out" ;;
+      *) echo '{"status": "ok", "provider": "openai", "month": "2026-11"}' > "$out" ;;
+    esac ;;
+  *) : ;;
+esac
+exit 0

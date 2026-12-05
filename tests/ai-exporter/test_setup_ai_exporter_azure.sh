@@ -1,0 +1,379 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Tests for setup-ai-exporter-azure.sh. They run the real script against a fake `az` and `curl` (tests/ai-exporter/
+# fakebin), so nothing real is downloaded or changed. Run:  bash tests/ai-exporter/test_setup_ai_exporter_azure.sh
+# =============================================================================
+set -u
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT="$HERE/../../setup-ai-exporter-azure.sh"
+ANT_KEY="sk-ant-admin01-test-only-not-a-real-key"
+OAI_KEY="sk-admin-test-only-not-a-real-key"
+SUB="11111111-2222-3333-4444-555555555555"
+PASS=0 FAIL=0 FAILED=()
+
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+make_release() {  # make_release <tag> <version> [package content] [azure: yes|no]
+  local dir="$FAKE_RELEASE_DIR/$1" zip="ai-exporter-$2.zip" azip="ai-exporter-azure-$2.zip"
+  mkdir -p "$dir"
+  printf '%s' "zip bytes of $2" > "$dir/$zip"
+  printf 'AWSTemplateFormatVersion: "2010-09-09"\n' > "$dir/ai-exporter-template.yaml"
+  printf '%s' "${3:-azure package of $2}" > "$dir/$azip"
+  printf '{"$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#", "version": "%s"}\n' "$2" \
+    > "$dir/ai-exporter-azure-template.json"
+  if [ "${4:-yes}" = "yes" ]; then
+    printf '{"tag": "%s", "version": "%s", "zip_file": "%s", "zip_sha256": "%s", "template_file": "ai-exporter-template.yaml", "template_sha256": "%s", "azure_zip_file": "%s", "azure_zip_sha256": "%s", "azure_template_file": "ai-exporter-azure-template.json", "azure_template_sha256": "%s"}\n' \
+      "$1" "$2" "$zip" "$(sha "$dir/$zip")" "$(sha "$dir/ai-exporter-template.yaml")" "$azip" "$(sha "$dir/$azip")" \
+      "$(sha "$dir/ai-exporter-azure-template.json")" > "$dir/ai-exporter-manifest.json"
+  else
+    printf '{"tag": "%s", "version": "%s", "zip_file": "%s", "zip_sha256": "%s", "template_file": "ai-exporter-template.yaml", "template_sha256": "%s"}\n' \
+      "$1" "$2" "$zip" "$(sha "$dir/$zip")" "$(sha "$dir/ai-exporter-template.yaml")" > "$dir/ai-exporter-manifest.json"
+  fi
+}
+
+setup_env() {
+  T="$(mktemp -d)"
+  export FAKE_AZ_LOG="$T/az.log" FAKE_AZ_DIR="$T/az" FAKE_RELEASE_DIR="$T/releases"
+  export FAKE_AWS_LOG="$T/curl.log"   # the shared fake curl logs its calls there
+  export AI_EXPORTER_RELEASE_BASE="https://example.invalid/releases/download" AI_EXPORTER_DIR="$T/work"
+  export AI_EXPORTER_STATE_DIR="$T" PATH="$HERE/fakebin:$PATH"
+  export ANTHROPIC_ADMIN_KEY="$ANT_KEY" OPENAI_ADMIN_KEY="$OAI_KEY"
+  export AI_EXPORTER_KEY_RETRY_SECONDS=0 AI_EXPORTER_KEY_RETRIES=4
+  export TMPDIR="$T/tmp"  # so the temp-key check below looks where the script really writes
+  unset AI_EXPORTER_STATE FAKE_AZ_VERSION
+  mkdir -p "$FAKE_AZ_DIR" "$TMPDIR" && : > "$FAKE_AZ_LOG"
+  make_release ai-exporter-1.0.0 1.0.0
+  STATE="$T/.cloudpi-ai-exporter-azure.cloudpi-ai-exporter.state"
+  PARAMS="$T/.cloudpi-ai-exporter-azure.cloudpi-ai-exporter.params.state"
+}
+
+run() { OUT="$("$SCRIPT" "$@" < /dev/null 2>&1)"; CODE=$?; }
+install_ok() { run install --release ai-exporter-1.0.0 --org-id 44 --location eastus "$@"; }
+log_has() { grep -qF -- "$1" "$FAKE_AZ_LOG"; }
+params_has() { [ -f "$FAKE_AZ_DIR/params.json" ] && grep -qF -- "\"$1\": {\"value\": $2}" "$FAKE_AZ_DIR/params.json"; }
+expect() {  # expect <what> [!] <command...>: a leading ! means the command must fail
+  local what="$1" negate=false ok=false; shift
+  if [ "${1:-}" = "!" ]; then negate=true; shift; fi
+  if "$@"; then ok=true; fi
+  if [ "$ok" != "$negate" ]; then return 0; fi
+  echo "    expected: $what"; exit 1  # ends this test (each runs in its own subshell), even mid-chain
+}
+every_change_names_the_subscription() {  # az calls other than version/account id/ad must carry --subscription
+  ! grep -v '^az version\|^az account show --query id\|^az ad ' "$FAKE_AZ_LOG" | grep -vqF -- "--subscription $SUB"
+}
+
+# ---- usage and checks before anything happens ----
+
+t_help() { run --help; expect "exit 0" [ "$CODE" -eq 0 ] && expect "usage" grep -q "install" <<< "$OUT"; }
+
+t_unknown_command() { run explode; expect "exit 2" [ "$CODE" -eq 2 ]; }
+
+t_install_needs_release_and_org() {
+  run install --org-id 44; expect "fails without --release" [ "$CODE" -ne 0 ] && expect "names --release" grep -q -- "--release" <<< "$OUT" &&
+  run install --release ai-exporter-1.0.0; expect "fails without --org-id" [ "$CODE" -ne 0 ] && expect "names --org-id" grep -q -- "--org-id" <<< "$OUT"
+}
+
+t_bad_values_refused_before_any_az_call() {
+  run install --release ai-exporter-1.0.0 --org-id 44 --schedule "cron(0 6 * * ? *)"
+  expect "aws-style schedule refused" [ "$CODE" -eq 2 ] && expect "says NCRONTAB" grep -q "NCRONTAB" <<< "$OUT" &&
+  run install --release ai-exporter-1.0.0 --org-id 44 --output-account "Bad_Name"
+  expect "bad account name refused" [ "$CODE" -eq 2 ] &&
+  run install --release ai-exporter-1.0.0 --org-id 44 --cloudpi-principal-id "not-a-guid"
+  expect "bad principal refused" [ "$CODE" -eq 2 ] &&
+  run install --release ai-exporter-1.0.0 --org-id 44 --stack "an-extremely-long-stack-name-over-forty-chars"
+  expect "long stack refused" [ "$CODE" -eq 2 ] &&
+  expect "az never called" [ ! -s "$FAKE_AZ_LOG" ]
+}
+
+t_gateway_commands_say_not_on_azure_yet() {
+  run add-gateway-source --name litellm
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says not yet" grep -q "not available on Azure yet" <<< "$OUT"
+}
+
+t_old_azure_cli_refused() {
+  export FAKE_AZ_VERSION="2.54.0"
+  install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "names the version" grep -q "2.54.0; 2.64.0 or newer" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "stack group create"
+}
+
+t_signed_out_cli_refused() {
+  touch "$FAKE_AZ_DIR/signed-out"
+  install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says az login" grep -q "az login" <<< "$OUT"
+}
+
+t_new_resource_group_needs_a_location() {
+  run install --release ai-exporter-1.0.0 --org-id 44
+  expect "refused" [ "$CODE" -ne 0 ] && expect "names --location" grep -q -- "--location" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "stack group create"
+}
+
+# ---- the release ----
+
+t_bad_tag_refused() { run install --release "../x" --org-id 44 --location eastus; expect "refused" [ "$CODE" -ne 0 ] && expect "message" grep -q "not a valid tag" <<< "$OUT"; }
+
+t_damaged_package_refused() {
+  printf 'tampered' > "$FAKE_RELEASE_DIR/ai-exporter-1.0.0/ai-exporter-azure-1.0.0.zip"
+  install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says damaged" grep -q "function package is damaged" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "stack group create" && expect "nothing uploaded" ! log_has "config-zip"
+}
+
+t_damaged_template_refused() {
+  printf '{}' > "$FAKE_RELEASE_DIR/ai-exporter-1.0.0/ai-exporter-azure-template.json"
+  install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says damaged" grep -q "template is damaged" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "stack group create"
+}
+
+t_release_without_azure_edition_refused() {
+  make_release ai-exporter-0.2.0 0.2.0 "" no
+  run install --release ai-exporter-0.2.0 --org-id 44 --location eastus
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says no Azure edition" grep -q "has no Azure edition" <<< "$OUT"
+}
+
+t_pinned_sha_mismatch_refused() {
+  install_ok --expect-sha256 "$(printf '%064d' 0)"
+  expect "refused" [ "$CODE" -ne 0 ] && expect "names the pin" grep -q -- "--expect-sha256" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "stack group create"
+}
+
+# ---- install ----
+
+t_install_creates_the_group_deploys_the_stack_stores_keys_and_uploads_the_code() {
+  install_ok --backfill-months 3 --alarm-email ops@example.com
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "group created" log_has "group create --name cloudpi-ai-exporter --location eastus" &&
+  expect "stack deployed" log_has "stack group create --name cloudpi-ai-exporter --resource-group cloudpi-ai-exporter" &&
+  expect "release template" log_has "ai-exporter-azure-template.json" &&
+  expect "unmanaged resources are deleted" log_has "--action-on-unmanage deleteResources" &&
+  expect "subscription named on every call" every_change_names_the_subscription &&
+  expect "parameters" params_has orgId '"44"' && params_has location '"eastus"' && params_has backfillMonths 3 &&
+  params_has enableAnthropic true && params_has enableOpenAI true && params_has schedule '"0 0 6 * * *"' &&
+  params_has deployerObjectId '"99999999-8888-7777-6666-555555555555"' && params_has deployerPrincipalType '"User"' &&
+  params_has alarmEmail '"ops@example.com"' && params_has uninstalling false &&
+  expect "anthropic key stored" [ "$(cat "$FAKE_AZ_DIR/secret-anthropic-admin-key")" = "$ANT_KEY" ] &&
+  expect "openai key stored" [ "$(cat "$FAKE_AZ_DIR/secret-openai-admin-key")" = "$OAI_KEY" ] &&
+  expect "in the stack's vault" log_has "keyvault secret set --vault-name aiexp-abc123" &&
+  expect "keys passed as files" log_has "--file " &&
+  expect "package uploaded" grep -q "ai-exporter-azure-1.0.0.zip" "$FAKE_AZ_DIR/deployed-zip" &&
+  expect "no remote build" log_has "--build-remote false" &&
+  expect "keys stored before the code runs" [ "$(grep -n 'keyvault secret set' "$FAKE_AZ_LOG" | tail -1 | cut -d: -f1)" -lt "$(grep -n 'config-zip' "$FAKE_AZ_LOG" | cut -d: -f1)" ] &&
+  expect "state written" grep -q "SUBSCRIPTION=$SUB" "$STATE" && expect "settings kept" grep -q '"backfillMonths": {"value": 3}' "$PARAMS"
+}
+
+t_an_existing_group_is_used_and_its_location_taken() {
+  touch "$FAKE_AZ_DIR/rg"
+  run install --release ai-exporter-1.0.0 --org-id 44 --resource-group my-rg
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "group not created" ! grep -q "^az group create" "$FAKE_AZ_LOG" &&
+  expect "into my-rg" log_has "--resource-group my-rg" && expect "location from the group" params_has location '"westeurope"'
+}
+
+t_a_service_principal_installer_gets_its_own_object_id() {
+  touch "$FAKE_AZ_DIR/sp"
+  install_ok
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "sp object id" params_has deployerObjectId '"12121212-3434-5656-7878-909090909090"' &&
+  expect "sp type" params_has deployerPrincipalType '"ServicePrincipal"'
+}
+
+t_one_provider_and_cloudpi_access() {
+  unset ANTHROPIC_ADMIN_KEY
+  touch "$FAKE_AZ_DIR/no-anthropic"
+  install_ok --providers openai --cloudpi-principal-id 0f0f0f0f-1111-2222-3333-444444444444 --requester-mode hashed
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "anthropic off" params_has enableAnthropic false &&
+  expect "cloudpi reader" params_has cloudPiPrincipalId '"0f0f0f0f-1111-2222-3333-444444444444"' &&
+  expect "hashed" params_has requesterMode '"hashed"' &&
+  expect "only openai stored" [ ! -f "$FAKE_AZ_DIR/secret-anthropic-admin-key" ] && [ -f "$FAKE_AZ_DIR/secret-openai-admin-key" ]
+}
+
+t_key_store_waits_for_the_new_permission() {
+  echo 2 > "$FAKE_AZ_DIR/kv-forbidden"   # Key Vault says Forbidden twice while the role assignment spreads
+  install_ok
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "waited" grep -q "waiting for the Key Vault permission" <<< "$OUT" &&
+  expect "stored in the end" [ -f "$FAKE_AZ_DIR/secret-openai-admin-key" ]
+}
+
+t_key_store_waits_while_a_new_vault_is_not_reachable_yet() {
+  echo 2 > "$FAKE_AZ_DIR/kv-dns"   # a brand-new vault's DNS name can take a moment to resolve
+  install_ok
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "waited" grep -q "waiting for the Key Vault" <<< "$OUT" &&
+  expect "stored in the end" [ -f "$FAKE_AZ_DIR/secret-anthropic-admin-key" ]
+}
+
+t_a_managed_identity_login_is_refused_clearly() {
+  touch "$FAKE_AZ_DIR/mi"
+  install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says why" grep -q "signed in with a managed identity" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "stack group create"
+}
+
+t_status_reads_only_json_run_logs_never_folder_entries() {
+  install_ok
+  run status
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "latest log by .json name" log_has "sort_by([?ends_with(name, '.json')], &properties.lastModified)" &&
+  expect "logs of the run by .json name" log_has "[?ends_with(name, '.json')].name"
+}
+
+t_key_store_gives_up_on_another_error() {
+  touch "$FAKE_AZ_DIR/kv-broken"
+  install_ok
+  expect "fails" [ "$CODE" -ne 0 ] && expect "says so" grep -q "could not store the anthropic admin key" <<< "$OUT" &&
+  expect "did not wait" ! grep -q "waiting for the Key Vault" <<< "$OUT" && expect "no code uploaded" ! log_has "config-zip"
+}
+
+t_a_failed_deploy_stops_before_keys_and_code() {
+  touch "$FAKE_AZ_DIR/deploy-fails"
+  install_ok
+  expect "fails" [ "$CODE" -ne 0 ] && expect "says where to look" grep -q "deployment stack" <<< "$OUT" &&
+  expect "no key stored" ! log_has "keyvault secret set" && expect "no state" [ ! -f "$STATE" ]
+}
+
+t_keys_never_appear_in_output_logs_or_state() {
+  install_ok
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "not in output" ! grep -qF "$ANT_KEY" <<< "$OUT" && expect "not in output" ! grep -qF "$OAI_KEY" <<< "$OUT" &&
+  expect "not on any az command line" ! log_has "$ANT_KEY" && expect "not on any az command line" ! log_has "$OAI_KEY" &&
+  expect "not in the state" ! grep -qF "sk-" "$STATE" && expect "not in the settings" ! grep -qF "sk-" "$PARAMS" &&
+  expect "not in the template parameters" ! grep -qF "sk-" "$FAKE_AZ_DIR/params.json" &&
+  expect "temp key file removed" [ ! -e "$(cat "$FAKE_AZ_DIR/last-key-path")" ] &&
+  expect "no work folder left" [ -z "$(ls -A "$TMPDIR")" ]
+}
+
+t_dry_run_changes_nothing() {
+  run install --release ai-exporter-1.0.0 --org-id 44 --location eastus --dry-run
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "says dry run" grep -q "dry run finished" <<< "$OUT" &&
+  expect "shows the parameters" grep -q 'parameter orgId="44"' <<< "$OUT" &&
+  expect "no group created" ! grep -q "^az group create" "$FAKE_AZ_LOG" && expect "no stack deployed" [ ! -f "$FAKE_AZ_DIR/stack" ] &&
+  expect "no key stored" ! log_has "keyvault secret set" && expect "no code uploaded" ! log_has "config-zip" &&
+  expect "no state" [ ! -f "$STATE" ] && expect "no key in the output" ! grep -qF "$OAI_KEY" <<< "$OUT"
+}
+
+t_a_second_install_in_another_group_needs_another_stack() {
+  install_ok
+  run install --release ai-exporter-1.0.0 --org-id 44 --location eastus --resource-group other-rg
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says use --stack" grep -q -- "--stack <another name>" <<< "$OUT"
+}
+
+# ---- day to day ----
+
+t_set_key_stores_only_that_key() {
+  install_ok; rm -f "$FAKE_AZ_DIR"/secret-*; : > "$FAKE_AZ_LOG"
+  OPENAI_ADMIN_KEY="sk-admin-rotated-test-only" run set-key openai
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "rotated" [ "$(cat "$FAKE_AZ_DIR/secret-openai-admin-key")" = "sk-admin-rotated-test-only" ] &&
+  expect "anthropic untouched" [ ! -f "$FAKE_AZ_DIR/secret-anthropic-admin-key" ] &&
+  expect "nothing redeployed" ! log_has "stack group create"
+}
+
+t_set_key_for_a_provider_that_is_off_is_refused() {
+  unset ANTHROPIC_ADMIN_KEY; touch "$FAKE_AZ_DIR/no-anthropic"; install_ok --providers openai
+  ANTHROPIC_ADMIN_KEY="$ANT_KEY" run set-key anthropic
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says not turned on" grep -q "not turned on" <<< "$OUT"
+}
+
+t_run_now_puts_the_plan_event_on_the_queue() {
+  install_ok; : > "$FAKE_AZ_LOG"
+  run run-now
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "plan event" [ "$(cat "$FAKE_AZ_DIR/queue-message")" = '{"mode": "plan"}' ] &&
+  expect "the run queue of the host account" log_has "storage message put --account-name aihostabc123 --queue-name ai-exporter-runs --auth-mode login"
+}
+
+t_status_shows_every_log_of_the_last_run() {
+  install_ok
+  run status
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "stack state" grep -q "succeeded" <<< "$OUT" &&
+  expect "abfss path" grep -q "abfss://ai-focus@aifocusabc123.dfs.core.windows.net/ai-billing/" <<< "$OUT" &&
+  expect "failed log shown" grep -q '"status": "failed", "provider": "anthropic"' <<< "$OUT" &&
+  expect "ok log shown" grep -q '"status": "ok", "provider": "openai"' <<< "$OUT"
+}
+
+t_status_before_any_run() {
+  install_ok; touch "$FAKE_AZ_DIR/no-runs"
+  run status
+  expect "exit 0" [ "$CODE" -eq 0 ] && expect "none yet" grep -q "last run: none yet" <<< "$OUT"
+}
+
+t_commands_without_an_install_say_so() {
+  run status
+  expect "fails" [ "$CODE" -ne 0 ] && expect "says install first" grep -q "install first" <<< "$OUT"
+}
+
+t_upgrade_redeploys_the_new_template_with_the_same_settings_and_new_code() {
+  install_ok --backfill-months 4 --cloudpi-principal-id 0f0f0f0f-1111-2222-3333-444444444444
+  make_release ai-exporter-1.1.0 1.1.0
+  rm -f "$FAKE_AZ_DIR/params.json" "$FAKE_AZ_DIR"/secret-*
+  run upgrade ai-exporter-1.1.0
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "same settings" params_has backfillMonths 4 && params_has cloudPiPrincipalId '"0f0f0f0f-1111-2222-3333-444444444444"' &&
+  params_has orgId '"44"' && params_has location '"eastus"' &&
+  expect "new code" grep -q "ai-exporter-azure-1.1.0.zip" "$FAKE_AZ_DIR/deployed-zip" &&
+  expect "keys not touched" ! ls "$FAKE_AZ_DIR"/secret-* > /dev/null 2>&1 &&
+  expect "release recorded" grep -q "RELEASE=ai-exporter-1.1.0" "$STATE"
+}
+
+# ---- uninstall ----
+
+t_uninstall_needs_confirmation() {
+  install_ok
+  run uninstall
+  expect "refused without a terminal" [ "$CODE" -ne 0 ] && expect "asks for --yes" grep -q -- "--yes" <<< "$OUT" &&
+  expect "nothing deleted" ! log_has "stack group delete"
+}
+
+t_uninstall_keeps_the_focus_files() {
+  install_ok
+  run uninstall --yes
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "redeployed in uninstall mode" grep -q '"uninstalling": {"value": true}' "$FAKE_AZ_DIR/uninstall-params.json" &&
+  expect "same settings" grep -q '"orgId": {"value": "44"}' "$FAKE_AZ_DIR/uninstall-params.json" &&
+  expect "then detached, not deleted" log_has "stack group delete --name cloudpi-ai-exporter --resource-group cloudpi-ai-exporter --action-on-unmanage detachAll" &&
+  expect "never deleteAll" ! log_has "deleteAll" &&
+  expect "vault purged" log_has "keyvault purge --name aiexp-abc123 --location eastus" &&
+  expect "says kept" grep -q "aifocusabc123 and its FOCUS files are kept" <<< "$OUT" &&
+  expect "state removed" [ ! -f "$STATE" ] && [ ! -f "$PARAMS" ]
+}
+
+t_uninstall_with_delete_data_deletes_everything() {
+  install_ok
+  run uninstall --yes --delete-data
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "deleteAll" log_has "stack group delete --name cloudpi-ai-exporter --resource-group cloudpi-ai-exporter --action-on-unmanage deleteAll" &&
+  expect "no uninstall-mode deploy" [ ! -f "$FAKE_AZ_DIR/uninstall-params.json" ] &&
+  expect "resource group kept" ! grep -q "^az group delete" "$FAKE_AZ_LOG"
+}
+
+t_a_failed_purge_only_warns() {
+  install_ok; touch "$FAKE_AZ_DIR/purge-fails"
+  run uninstall --yes
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "warns" grep -q "could not be purged" <<< "$OUT"
+}
+
+t_uninstall_dry_run_deletes_nothing() {
+  install_ok
+  run uninstall --yes --delete-data --dry-run
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "stack still there" [ -f "$FAKE_AZ_DIR/stack" ] &&
+  expect "state kept" [ -f "$STATE" ]
+}
+
+# ---- runner ----
+t_an_upgrade_by_someone_else_keeps_the_installs_deployer() {  # review 2026-12-04
+  install_ok
+  expect "installed as the user ($OUT)" params_has deployerObjectId '"99999999-8888-7777-6666-555555555555"' &&
+  touch "$FAKE_AZ_DIR/sp" && make_release ai-exporter-1.1.0 1.1.0 &&
+  run upgrade ai-exporter-1.1.0
+  expect "upgraded ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "the original deployer kept" params_has deployerObjectId '"99999999-8888-7777-6666-555555555555"' &&
+  expect "and its type" params_has deployerPrincipalType '"User"' && expect "says so" grep -q "keeping the install's deployer" <<< "$OUT"
+}
+
+TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
+for t in $TESTS; do
+  if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi
+done
+echo
+echo "$PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ] || { printf '  %s\n' "${FAILED[@]}"; exit 1; }
