@@ -39,7 +39,7 @@ STACK="cloudpi-ai-exporter" PROJECT="" REGION="" RELEASE="" ORG_ID="" PROVIDERS=
 REQUESTER_MODE="full" SCHEDULE="0 6 * * *" ALARM_EMAIL="" OUTPUT_BUCKET="" OUTPUT_PREFIX="ai-billing" CLOUDPI_SA=""
 POSITIONAL="" EXPECT_SHA="" SOURCE_PATH="" SOURCE_SHA="" WORKDIR="" ACCOUNT=""
 ANTHROPIC_KEY="" OPENAI_KEY=""
-SECRET_IDS_anthropic="anthropic-admin-key" SECRET_IDS_openai="openai-admin-key"
+SECRET_anthropic="" SECRET_openai=""   # the stack's Secret Manager secrets (resolve_secret_ids)
 trap '[ -z "$WORKDIR" ] || rm -rf "$WORKDIR"' EXIT
 
 log_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
@@ -170,7 +170,25 @@ gc_path() {  # a path gcloud can open: on Windows (Git Bash) gcloud is a Windows
     if command -v cygpath > /dev/null 2>&1; then cygpath -m "$1"; else echo "$1"; fi
 }
 provider_on() { [[ ",$PROVIDERS," == *",$1,"* ]]; }
-secret_id() { local v="SECRET_IDS_$1"; echo "${!v}"; }
+secret_id() { local v="SECRET_$1"; echo "${!v}"; }
+resolve_secret_ids() {  # each stack has its own secrets (review 2026-12-04: one shared name let a second stack
+    # overwrite the first one's keys and an uninstall delete them). The name saved at install is kept; an install
+    # made before per-stack names keeps the shared name it uses; a new install names them after the stack.
+    local p saved
+    for p in anthropic openai; do
+        saved="$(state_get "SECRET_$p")"
+        if [ -n "$saved" ]; then printf -v "SECRET_$p" '%s' "$saved"
+        elif [ -f "$STATE_FILE" ]; then printf -v "SECRET_$p" '%s' "$p-admin-key"
+        else printf -v "SECRET_$p" '%s' "${STACK}-$p-admin-key"; fi
+    done
+}
+secret_owner() { query secrets describe "$1" --format='value(labels.managed-by)' 2>/dev/null; }   # exit 1: no secret
+require_own_secret() {  # require_own_secret <id>: refuse a secret this install did not create
+    local owner
+    if owner="$(secret_owner "$1")" && [ "$owner" != "$STACK" ]; then
+        die "a secret named $1 already exists in project $PROJECT and is not this install's (label managed-by: ${owner:-none}); use another --stack name, or remove that secret"
+    fi
+}
 
 # Names, all from the stack (a GCP service account id is at most 30 characters)
 job_name() { echo "$STACK"; }
@@ -297,6 +315,7 @@ store_key() {  # store_key <provider> <key>: a new secret version, through a pri
     local provider="$1" key="$2" id tmp
     [ -n "$key" ] || die "refusing to store an empty $provider admin key"
     id="$(secret_id "$provider")"
+    require_own_secret "$id"
     if $DRY_RUN; then log_done "" "store the $provider admin key as a new version of secret $id"; return 0; fi
     tmp="$(private_file ai-exporter-key)"
     printf '%s' "$key" > "$tmp"
@@ -308,6 +327,7 @@ store_key() {  # store_key <provider> <key>: a new secret version, through a pri
 
 ensure_secret() {  # ensure_secret <provider>: the secret, readable by the job's service account only
     local id; id="$(secret_id "$1")"
+    require_own_secret "$id"
     if ! query secrets describe "$id" --format='value(name)' > /dev/null 2>&1; then
         mutate secrets create "$id" --replication-policy automatic --labels "managed-by=$STACK" > /dev/null
         log_done "secret $id created" "create the secret $id"
@@ -418,7 +438,7 @@ save_state() {  # ids and names only, never a key
     (umask 077; printf '%s\n' "STACK=$STACK" "PROJECT=$PROJECT" "REGION=$REGION" "RELEASE=$RELEASE" "ORG_ID=$ORG_ID" \
         "PROVIDERS=$PROVIDERS" "OUTPUT_BUCKET=$OUTPUT_BUCKET" "OUTPUT_PREFIX=$OUTPUT_PREFIX" "SCHEDULE=$SCHEDULE" \
         "BACKFILL=$BACKFILL" "REQUESTER_MODE=$REQUESTER_MODE" \
-        "ALERT_POLICY=$POLICY" "ALERT_CHANNEL=$CHANNEL" > "$STATE_FILE")
+        "ALERT_POLICY=$POLICY" "ALERT_CHANNEL=$CHANNEL" "SECRET_anthropic=$SECRET_anthropic" "SECRET_openai=$SECRET_openai" > "$STATE_FILE")
 }
 state_get() { if [ -f "$STATE_FILE" ]; then sed -n "s/^$1=//p" "$STATE_FILE" | head -n 1; fi; }
 load_state() {
@@ -429,6 +449,7 @@ load_state() {
     PROVIDERS="$(state_get PROVIDERS)"; OUTPUT_BUCKET="$(state_get OUTPUT_BUCKET)"; OUTPUT_PREFIX="$(state_get OUTPUT_PREFIX)"
     SCHEDULE="$(state_get SCHEDULE)"; POLICY="$(state_get ALERT_POLICY)"; CHANNEL="$(state_get ALERT_CHANNEL)"
     BACKFILL="$(state_get BACKFILL)"; REQUESTER_MODE="$(state_get REQUESTER_MODE)"
+    resolve_secret_ids
 }
 
 # -- gateway sources (spec 147 Task 26a) -----------------------------------------------------------------------------
@@ -678,6 +699,7 @@ cmd_install() {
         [ "$(state_get PROJECT)" = "$PROJECT" ] || die "the stack $STACK is already installed in project $(state_get PROJECT): use --stack <another name> for a second install"
         POLICY="$(state_get ALERT_POLICY)"; CHANNEL="$(state_get ALERT_CHANNEL)"
     fi
+    resolve_secret_ids
     fetch_release "$RELEASE"
     log_step "enabling the APIs the exporter needs"
     mutate services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com \
@@ -791,7 +813,13 @@ cmd_uninstall() {
         fi
     fi
     for p in anthropic openai; do
-        if provider_on "$p"; then mutate secrets delete "$(secret_id "$p")" > /dev/null 2>&1 || true; fi
+        if provider_on "$p"; then   # only a secret this install created
+            if [ "$(secret_owner "$(secret_id "$p")")" = "$STACK" ]; then
+                mutate secrets delete "$(secret_id "$p")" > /dev/null 2>&1 || true
+            else
+                log_warn "the secret $(secret_id "$p") is not this install's (label managed-by); left as it is"
+            fi
+        fi
     done
     if $DELETE_DATA; then
         mutate storage rm --recursive "gs://$OUTPUT_BUCKET" > /dev/null || die "could not delete the bucket $OUTPUT_BUCKET"

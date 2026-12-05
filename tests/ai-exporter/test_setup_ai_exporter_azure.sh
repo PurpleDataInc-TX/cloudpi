@@ -531,6 +531,16 @@ t_a_failed_redeploy_takes_back_the_read_access_just_given() {
   expect "then removed" log_has "role assignment delete" && expect "says so" grep -q "removing the read access just given" <<< "$OUT"
 }
 
+t_an_upgrade_by_someone_else_keeps_the_installs_deployer() {  # review 2026-12-04
+  install_ok
+  expect "installed as the user ($OUT)" params_has deployerObjectId '"99999999-8888-7777-6666-555555555555"' &&
+  touch "$FAKE_AZ_DIR/sp" && make_release ai-exporter-1.1.0 1.1.0 &&
+  run upgrade ai-exporter-1.1.0
+  expect "upgraded ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "the original deployer kept" params_has deployerObjectId '"99999999-8888-7777-6666-555555555555"' &&
+  expect "and its type" params_has deployerPrincipalType '"User"' && expect "says so" grep -q "keeping the install's deployer" <<< "$OUT"
+}
+
 TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
 for t in $TESTS; do
   if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi

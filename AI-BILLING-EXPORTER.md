@@ -253,7 +253,7 @@ in your project, built by Cloud Build from the release's source package (no imag
 | Created | What for |
 |---|---|
 | A GCS bucket (uniform access, public access prevented) | The FOCUS files, at `gs://<bucket>/ai-billing/`; run logs are deleted after 90 days |
-| Secret Manager secrets `anthropic-admin-key`, `openai-admin-key` | The admin keys; only the job's service account may read them |
+| Secret Manager secrets `<stack>-anthropic-admin-key`, `<stack>-openai-admin-key` | The admin keys; only the job's service account may read them. Each install has its own (installs made before 0.4.0 keep `anthropic-admin-key` / `openai-admin-key`); a secret of that name that the install did not create is refused, never taken over |
 | A Cloud Run job (Python 3.12, no retries, up to 4 hours a run) | Runs the exporter; signs in with its own service account, no key file |
 | Cloud Scheduler job `<stack>-daily` | Starts the job daily at 06:00 UTC, as a second service account that may only start it |
 | A Cloud Monitoring alert | A failed run raises it (and e-mails `--alarm-email` if given) |

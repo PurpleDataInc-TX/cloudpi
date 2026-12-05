@@ -657,6 +657,15 @@ cmd_upgrade() {
     need_tool curl
     WORKDIR="$(mktemp -d)"
     check_az
+    # The deployer saved at install keeps its roles: whoever runs the upgrade must not replace it, or the original
+    # installer loses its Key Vault role and their next set-key fails with 403 (review, 2026-12-04). As the gateway
+    # commands and uninstall do.
+    local saved_id saved_type
+    saved_id="$(param_get deployerObjectId)"; saved_type="$(param_get deployerPrincipalType)"
+    if [ -n "$saved_id" ]; then
+        [ "$saved_id" = "$DEPLOYER_ID" ] || log_info "keeping the install's deployer ($saved_type $saved_id) and its roles"
+        DEPLOYER_ID="$saved_id"; DEPLOYER_TYPE="${saved_type:-$DEPLOYER_TYPE}"
+    fi
     fetch_release "$POSITIONAL"
     # The release's template with this install's own settings (a newer template may add resources), then the code.
     deploy_stack
