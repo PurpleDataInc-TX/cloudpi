@@ -41,9 +41,16 @@ case "$args" in
       outputs.outputPrefix.value) echo "ai-billing" ;;
       outputs.anthropicSecretName.value) [ -f "$FAKE_AZ_DIR/no-anthropic" ] && echo "" || echo "anthropic-admin-key" ;;
       outputs.openAISecretName.value) echo "openai-admin-key" ;;
+      outputs.identityPrincipalId.value) echo "abababab-cdcd-efef-0101-232323232323" ;;
       *) echo "None" ;;
     esac ;;
   "stack group delete"*) rm -f "$FAKE_AZ_DIR/stack" ;;
+  "storage account show"*)   # a gateway source's log account, in resource group logs-rg of the given subscription
+    [ -f "$FAKE_AZ_DIR/no-log-account" ] && { echo "ERROR: (ResourceNotFound) The storage account was not found." >&2; exit 3; }
+    echo "/subscriptions/$(arg_after --subscription "$@")/resourceGroups/logs-rg/providers/Microsoft.Storage/storageAccounts/$(arg_after --name "$@")" ;;
+  "role assignment create"*)
+    [ -f "$FAKE_AZ_DIR/role-fails" ] && { echo "ERROR: (AuthorizationFailed) does not have authorization to perform action 'Microsoft.Authorization/roleAssignments/write'" >&2; exit 1; }
+    : ;;
   "keyvault secret set"*)
     if [ -f "$FAKE_AZ_DIR/kv-forbidden" ] && [ "$(cat "$FAKE_AZ_DIR/kv-forbidden")" -gt 0 ]; then
       echo $(( $(cat "$FAKE_AZ_DIR/kv-forbidden") - 1 )) > "$FAKE_AZ_DIR/kv-forbidden"

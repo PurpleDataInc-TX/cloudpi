@@ -12,6 +12,8 @@
 #   ./setup-ai-exporter-azure.sh run-now               # start today's run now
 #   ./setup-ai-exporter-azure.sh status
 #   ./setup-ai-exporter-azure.sh uninstall [--delete-data]
+#   ./setup-ai-exporter-azure.sh add-gateway-source --name litellm --type litellm --storage-account acmellmlogs \
+#       --container litellm-logs --openai-all          # cost per team / user from LiteLLM's logs
 #
 # Everything is one Azure deployment stack (--stack) in one resource group: the template from the release
 # (ai-exporter-azure-template.json) creates the storage, Key Vault, function app, identity, roles and alert. The release
@@ -19,7 +21,8 @@
 # with --expect-sha256 / --expect-template-sha256 obtained from CloudPi through another channel).
 # Admin keys go to Key Vault only through private temporary files: never on a command line, never in a log, never in
 # the state file. They are read from a hidden prompt (or ANTHROPIC_ADMIN_KEY / OPENAI_ADMIN_KEY).
-# Each stack has its own state files (.cloudpi-ai-exporter-azure.<stack>.state and .params.state: ids and settings).
+# Each stack has its own state files (.cloudpi-ai-exporter-azure.<stack>.state, .params.state and .gateway.state: ids
+# and settings).
 # Needs: the Azure CLI 2.64 or newer, signed in (az login) with Owner (or Contributor + User Access Administrator) on
 # the resource group, curl, sha256sum (or shasum).
 # =============================================================================
@@ -48,7 +51,8 @@ log_done() {  # log_done <what was done> <what a dry run would do>: a dry run ne
     if $DRY_RUN; then [ -z "$2" ] || echo "  (dry run) would $2"; else [ -z "$1" ] || log_info "$1"; fi
 }
 log_dry_run_end() { log_info "dry run finished: nothing was changed. Run the same command without --dry-run to apply it."; }
-die() { log_error "$1"; exit 1; }
+ON_FAIL=""   # a function to undo a half-done change before exiting (review 2026-12-04)
+die() { log_error "$1"; if [ -n "$ON_FAIL" ]; then local undo="$ON_FAIL"; ON_FAIL=""; "$undo"; fi; exit 1; }
 usage_error() { log_error "$1"; echo "Run ./setup-ai-exporter-azure.sh --help for the options." >&2; exit 2; }
 
 # Every az call names the subscription (never the CLI's changing default). Reads change nothing and always run;
@@ -71,6 +75,23 @@ Commands
   run-now            start a run now instead of waiting for the daily timer
   status             the stack's status and the newest run logs
   uninstall          delete everything; the storage account with the FOCUS files is kept unless --delete-data
+
+Gateway sources (split each bill line per team / user by LLM-gateway logs; see AI-BILLING-EXPORTER.md)
+  add-gateway-source     read a gateway's logs: --name <name> --type litellm|cloudpi_record
+                         --storage-account <account> --container <container> (LiteLLM's AZURE_STORAGE_ACCOUNT_NAME
+                         and AZURE_STORAGE_FILE_SYSTEM) and a scope: which bill lines it may split, one per provider:
+                           --openai-projects <ids> | --openai-keys <ids> | --openai-all
+                           --anthropic-workspaces <ids> | --anthropic-keys <ids> | --anthropic-all
+                         optional: --prefix <folder> (only that folder is read), --no-person-ids <ids>,
+                         --log-subscription <id> (the log account is in another subscription)
+                         The function gets Storage Blob Data Reader on that container only: you need Owner or User
+                         Access Administrator on the log storage account.
+  set-gateway-source     the same options: replace a source's settings
+  remove-gateway-source  --name <name>: stop reading it and remove its read access
+  add-account-map        --source <name> --provider anthropic|openai --account <workspace or project id>
+                         and --model-id / --api-base / --key-alias: which gateway calls belong to which account
+  list-gateway-sources   the sources and account map of this install
+  These redeploy the installed release's template with the new gateway settings, and keep the other settings.
 
 Install options
   --release <tag>              REQUIRED. GitHub Release of cloudpi to install, for example ai-exporter-1.0.0
@@ -100,7 +121,7 @@ General options
   -h, --help
 
 Admin keys: the script asks for them with a hidden prompt. Without a terminal, set ANTHROPIC_ADMIN_KEY and/or
-OPENAI_ADMIN_KEY in the environment instead. Gateway sources (cost per team / user) are not available on Azure yet.
+OPENAI_ADMIN_KEY in the environment instead.
 EOF
 }
 
@@ -230,6 +251,12 @@ write_params() {  # write_params <file> [uninstalling]: the template's parameter
         printf '  "deployerPrincipalType": {"value": "%s"},\n' "$DEPLOYER_TYPE"
         printf '  "cloudPiPrincipalId": {"value": "%s"},\n' "$CLOUDPI_PRINCIPAL"
         printf '  "alarmEmail": {"value": "%s"},\n' "$(json_escape "$ALARM_EMAIL")"
+        if template_has_gateway; then
+            printf '  "gatewaySources": {"value": %s},\n' "$(gw_param sources)"
+            printf '  "gatewayAccountMap": {"value": %s},\n' "$(gw_param map)"
+        elif [ "$(gw_param sources)" != "[]" ]; then
+            die "the release $RELEASE has no gateway support, but this install has gateway sources: use a release with gateway sources"
+        fi
         printf '  "uninstalling": {"value": %s}\n }\n}\n' "$uninstalling"
     } > "$file"
 }
@@ -337,6 +364,253 @@ load_params() {  # the install's own settings, so an upgrade or uninstall redepl
     OUTPUT_ACCOUNT="$(param_get outputAccountName)"; OUTPUT_CONTAINER="$(param_get outputContainer)"
     OUTPUT_PREFIX="$(param_get outputPrefix)"; CLOUDPI_PRINCIPAL="$(param_get cloudPiPrincipalId)"
     ALARM_EMAIL="$(param_get alarmEmail)"
+}
+
+# -- gateway sources (spec 147 Task 26a) -----------------------------------------------------------------------------
+# The same commands as setup-ai-exporter.sh on AWS. A source is the container LiteLLM's azure_storage logger writes
+# to, in any storage account; the function reads it with its managed identity, which this script gives Storage Blob
+# Data Reader on that container only. The settings are kept in the stack's gateway state file (written by this script
+# only, so no JSON parser is needed): GW_SOURCE_<name>=<its JSON>, GW_ACCOUNT_ / GW_BUCKET_ (container) / GW_PREFIX_ /
+# GW_CONTAINER_<name> (the container's resource id, for the role), GW_SCOPE_<name>_<provider> for the overlap check,
+# and GW_MAP=<one account-map entry> lines. The template's gatewaySources / gatewayAccountMap are made from them.
+GW_STATE="" GW_NEXT=""
+GW_NAME="" GW_TYPE="" GW_ACCOUNT="" GW_CONTAINER="" GW_PREFIX="" GW_NO_PERSON="" GW_LOG_SUB=""
+ANT_WS="" ANT_KEYS="" ANT_ALL=false OAI_PROJ="" OAI_KEYS="" OAI_ALL=false
+MAP_SOURCE="" MAP_PROVIDER="" MAP_ACCOUNT="" MAP_MODEL="" MAP_API="" MAP_KEY_ALIAS=""
+GW_ID_LIST='^[A-Za-z0-9_.:-]+(,[A-Za-z0-9_.:-]+)*$'
+BLOB_READER_ROLE="2a2b9908-6ea1-4ae2-8e65-a410df84e7d1"   # Storage Blob Data Reader (built-in role id)
+
+json_list() {  # json_list a,b,c -> ["a","b","c"]
+    local out="" item IFS=','
+    for item in $1; do out+="${out:+,}\"$(json_escape "$item")\""; done
+    printf '[%s]' "$out"
+}
+
+gw_scope_rule() {  # gw_scope_rule <provider> <ids for workspaces/projects> <key ids> <all?>: prints kind:ids, or ""
+    local provider="$1" accounts="$2" keys="$3" all="$4" kinds=0
+    [ -z "$accounts" ] || kinds=$((kinds + 1)); [ -z "$keys" ] || kinds=$((kinds + 1)); ! $all || kinds=$((kinds + 1))
+    [ "$kinds" -le 1 ] || usage_error "give one scope for $provider: its workspaces / projects, its API keys, or all"
+    [ -z "$accounts" ] || { check_value "--$provider scope" "$accounts" "$GW_ID_LIST" "a comma-separated list of ids"; echo "acc:$accounts"; return; }
+    [ -z "$keys" ] || { check_value "--$provider-keys" "$keys" "$GW_ID_LIST" "a comma-separated list of ids"; echo "keys:$keys"; return; }
+    ! $all || echo "all"
+}
+
+gw_scope_json() {  # gw_scope_json <provider> <rule>
+    local provider="$1" rule="$2" accounts="workspaces"
+    [ "$provider" = "anthropic" ] || accounts="projects"
+    case "$rule" in
+        all) printf '"%s":"all"' "$provider" ;;
+        acc:*) printf '"%s":{"%s":%s}' "$provider" "$accounts" "$(json_list "${rule#acc:}")" ;;
+        keys:*) printf '"%s":{"api_keys":%s}' "$provider" "$(json_list "${rule#keys:}")" ;;
+    esac
+}
+
+gw_overlaps() {  # gw_overlaps <rule a> <rule b>: true when two scopes of one provider share a bill line
+    local a="$1" b="$2" x
+    [ "$a" = "all" ] || [ "$b" = "all" ] && return 0
+    # workspaces / projects on one source and API keys on another can't be told apart: a key may belong to that
+    # workspace or project, and the bill line would then be split twice (review, 2026-12-04). So they count as overlapping.
+    [ "${a%%:*}" = "${b%%:*}" ] || return 0
+    local IFS=','
+    for x in ${a#*:}; do [[ ",${b#*:}," == *",$x,"* ]] && return 0; done
+    return 1
+}
+
+gw_get() { [ ! -f "$1" ] || sed -n "s/^$2=//p" "$1" | head -n 1; }  # gw_get <state file> <key>
+gw_names() { [ ! -f "$1" ] || sed -n 's/^GW_SOURCE_\([a-z0-9-]*\)=.*/\1/p' "$1"; }
+gw_drop() {  # gw_drop <state file> <name> [keep-map]: forget a source and (unless keep-map) its account-map entries
+    local tmp map_rule="^GW_MAP={\"source\":\"$2\","
+    [ "${3:-}" != keep-map ] || map_rule="^GW_SOURCE_$2="   # a pattern already dropped: every GW_MAP line stays
+    tmp="$(private_file ai-exporter-state)"
+    grep -v -e "^GW_SOURCE_$2=" -e "^GW_ACCOUNT_$2=" -e "^GW_BUCKET_$2=" -e "^GW_PREFIX_$2=" -e "^GW_CONTAINER_$2=" \
+        -e "^GW_SCOPE_$2_" -e "$map_rule" "$1" > "$tmp" || true
+    cat "$tmp" > "$1"; rm -f "$tmp"
+}
+gw_container_used() {  # gw_container_used <state file> <container id>: some source still reads that container
+    sed -n 's/^GW_CONTAINER_[a-z0-9-]*=//p' "$1" 2>/dev/null | grep -qxF -- "$2"
+}
+
+gw_param() {  # gw_param sources|map: the template parameter's JSON array, from $GW_NEXT (a change) or the saved state
+    local file="${GW_NEXT:-$GW_STATE}" out="" name
+    if [ "$1" = sources ]; then
+        for name in $(gw_names "$file"); do out+="${out:+,}$(gw_get "$file" "GW_SOURCE_$name")"; done
+    elif [ -f "$file" ]; then
+        out="$(sed -n 's/^GW_MAP=//p' "$file" | paste -sd, -)"
+    fi
+    printf '[%s]' "$out"
+}
+template_has_gateway() { grep -q '"gatewaySources"' "$TEMPLATE_PATH"; }
+
+gw_container_id() {  # gw_container_id <account> <container>: the container's resource id (the account must exist)
+    local id
+    id="$(az storage account show --name "$1" --subscription "$GW_LOG_SUB" --query id --output tsv 2>/dev/null)" || id=""
+    [[ "$id" =~ ^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Storage/storageAccounts/[a-z0-9]+$ ]] \
+        || die "the storage account $1 was not found in subscription $GW_LOG_SUB (pass --log-subscription <id> when it is in another subscription)"
+    echo "$id/blobServices/default/containers/$2"
+}
+
+gw_principal() {  # the function's managed identity (object id), from the stack
+    local principal; principal="$(stack_output identityPrincipalId)"
+    [ -n "$principal" ] || die "the stack $STACK has no function identity output: upgrade it to a release with gateway sources first"
+    echo "$principal"
+}
+
+gw_grant() {  # gw_grant <container id>: the function may read that container (only)
+    local principal; principal="$(gw_principal)" || exit 1
+    mutate role assignment create --assignee-object-id "$principal" --assignee-principal-type ServicePrincipal \
+        --role "$BLOB_READER_ROLE" --scope "$1" --output none \
+        || die "could not let the function read the container $1: you need Owner or User Access Administrator on its storage account"
+    log_done "the function may read ${1##*/storageAccounts/} (Storage Blob Data Reader)" "let the function read ${1##*/storageAccounts/} (Storage Blob Data Reader)"
+}
+
+gw_undo_grant() {  # the settings were not changed: remove the read access just given (no saved state records it)
+    log_warn "the settings were not changed: removing the read access just given to ${GW_UNDO##*/storageAccounts/}"
+    gw_revoke "$GW_UNDO" "$(gw_principal)"
+}
+
+gw_revoke() {  # gw_revoke <container id> <principal>: remove that read access again
+    mutate role assignment delete --assignee "$2" --role "$BLOB_READER_ROLE" --scope "$1" --output none \
+        || log_warn "could not remove the function's read access to ${1##*/storageAccounts/}: remove the role assignment in the portal"
+}
+
+gw_prepare() {  # gateway commands: the install, its settings and its release template, which must know gateways
+    load_params
+    need_tool curl
+    WORKDIR="$(mktemp -d)"
+    check_az
+    # the install's own deployer keeps its access (a stack redeploy sets the deployer's role assignments)
+    DEPLOYER_ID="$(param_get deployerObjectId)"; DEPLOYER_TYPE="$(param_get deployerPrincipalType)"
+    fetch_release "$RELEASE"
+    template_has_gateway || die "the installed release $RELEASE has no gateway support: upgrade it first (./setup-ai-exporter-azure.sh upgrade <a release with gateway sources>)"
+}
+
+gw_commit() {  # gw_commit <new state file> <what was done> <what a dry run would do>: redeploy the settings, save them
+    GW_NEXT="$1"
+    deploy_stack
+    if $DRY_RUN; then log_done "" "$3"; return 0; fi
+    (umask 077; cat "$1" > "$GW_STATE")
+    log_done "$2" "$3"
+}
+
+gw_finish() {
+    if $DRY_RUN; then log_dry_run_end; return 0; fi
+    log_info "the next run reads the gateway logs; see ./setup-ai-exporter-azure.sh status afterwards (the run log's gateway section)"
+}
+
+cmd_gateway_source() {  # add-gateway-source / set-gateway-source
+    local mode="$1"
+    load_state
+    [ -n "$GW_NAME" ] || usage_error "--name <name> is required"
+    check_value --name "$GW_NAME" '^[a-z0-9][a-z0-9-]{0,39}$' "lower-case letters, digits and '-', at most 40 characters"
+    [[ "$GW_TYPE" =~ ^(litellm|cloudpi_record)$ ]] || usage_error "--type must be litellm or cloudpi_record (got '$GW_TYPE')"
+    [ -n "$GW_ACCOUNT" ] || usage_error "--storage-account <the storage account the gateway logs to> is required"
+    check_value --storage-account "$GW_ACCOUNT" '^[a-z0-9]{3,24}$' "a storage account name (3-24 lowercase letters and digits)"
+    [ -n "$GW_CONTAINER" ] || usage_error "--container <the container the gateway logs to: LiteLLM's AZURE_STORAGE_FILE_SYSTEM> is required"
+    check_value --container "$GW_CONTAINER" '^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])$' "a container name (lowercase letters, digits, '-')"
+    [ -z "$GW_PREFIX" ] || check_value --prefix "$GW_PREFIX" '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$' "a folder like gateway-logs (no leading or trailing /)"
+    [ -z "$GW_LOG_SUB" ] || check_value --log-subscription "$GW_LOG_SUB" '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' "a subscription id (a GUID)"
+    [ -z "$GW_NO_PERSON" ] || check_value --no-person-ids "$GW_NO_PERSON" "$GW_ID_LIST" "a comma-separated list of ids"
+    local ant oai
+    ant="$(gw_scope_rule anthropic "$ANT_WS" "$ANT_KEYS" "$ANT_ALL")" || exit $?
+    oai="$(gw_scope_rule openai "$OAI_PROJ" "$OAI_KEYS" "$OAI_ALL")" || exit $?
+    [ -n "$ant$oai" ] || usage_error "a scope is required: which bill lines this gateway may split (--openai-projects, --anthropic-workspaces, --*-keys or --*-all)"
+    local exists; exists="$(gw_get "$GW_STATE" "GW_SOURCE_$GW_NAME")"
+    [ "$mode" = add ] && [ -n "$exists" ] && die "a gateway source $GW_NAME already exists: use set-gateway-source to change it"
+    [ "$mode" = set ] && [ -z "$exists" ] && die "there is no gateway source $GW_NAME: use add-gateway-source"
+    gw_prepare
+    GW_LOG_SUB="${GW_LOG_SUB:-$SUBSCRIPTION}"
+    local container_id old_container new name other p
+    container_id="$(gw_container_id "$GW_ACCOUNT" "$GW_CONTAINER")" || exit 1
+    old_container="$(gw_get "$GW_STATE" "GW_CONTAINER_$GW_NAME")"
+    new="$(private_file ai-exporter-state)"; [ ! -f "$GW_STATE" ] || cat "$GW_STATE" > "$new"
+    gw_drop "$new" "$GW_NAME" keep-map   # changing a source keeps its account map; remove-gateway-source drops it
+    for name in $(gw_names "$new"); do
+        for p in anthropic openai; do
+            local mine; [ "$p" = anthropic ] && mine="$ant" || mine="$oai"
+            other="$(gw_get "$new" "GW_SCOPE_${name}_$p")"
+            [ -z "$mine" ] || [ -z "$other" ] || ! gw_overlaps "$mine" "$other" \
+                || die "the $p scope of $GW_NAME would overlap the gateway source $name: a bill line may be split by one gateway only (two sources of one provider also need the same kind of scope: workspaces / projects, or API keys)"
+        done
+    done
+    local scope="" json
+    [ -z "$ant" ] || scope+="$(gw_scope_json anthropic "$ant")"
+    [ -z "$oai" ] || scope+="${scope:+,}$(gw_scope_json openai "$oai")"
+    json="{\"name\":\"$GW_NAME\",\"type\":\"$GW_TYPE\",\"storage\":\"blob\",\"account\":\"$GW_ACCOUNT\",\"bucket\":\"$GW_CONTAINER\",\"prefix\":\"$GW_PREFIX\",\"scope\":{$scope}"
+    [ -z "$GW_NO_PERSON" ] || json+=",\"no_person_ids\":$(json_list "$GW_NO_PERSON")"
+    json+="}"
+    { echo "GW_SOURCE_$GW_NAME=$json"; echo "GW_ACCOUNT_$GW_NAME=$GW_ACCOUNT"; echo "GW_BUCKET_$GW_NAME=$GW_CONTAINER"
+      echo "GW_PREFIX_$GW_NAME=$GW_PREFIX"; echo "GW_CONTAINER_$GW_NAME=$container_id"
+      [ -z "$ant" ] || echo "GW_SCOPE_${GW_NAME}_anthropic=$ant"
+      [ -z "$oai" ] || echo "GW_SCOPE_${GW_NAME}_openai=$oai"; } >> "$new"
+    gw_grant "$container_id"             # first, so the first run with the new settings may already read
+    if ! gw_container_used "$GW_STATE" "$container_id" 2>/dev/null; then GW_UNDO="$container_id"; ON_FAIL=gw_undo_grant; fi
+    local done_word="added"; [ "$mode" = add ] || done_word="changed"
+    gw_commit "$new" "gateway source $GW_NAME $done_word" "$mode the gateway source $GW_NAME"
+    ON_FAIL=""
+    if [ -n "$old_container" ] && [ "$old_container" != "$container_id" ] && ! gw_container_used "$new" "$old_container"; then
+        gw_revoke "$old_container" "$(gw_principal)"
+    fi
+    gw_finish
+}
+
+cmd_remove_gateway_source() {
+    load_state
+    [ -n "$GW_NAME" ] || usage_error "--name <name> is required"
+    [ -n "$(gw_get "$GW_STATE" "GW_SOURCE_$GW_NAME")" ] || die "there is no gateway source $GW_NAME (see list-gateway-sources)"
+    gw_prepare
+    local new container; container="$(gw_get "$GW_STATE" "GW_CONTAINER_$GW_NAME")"
+    new="$(private_file ai-exporter-state)"; cat "$GW_STATE" > "$new"
+    gw_drop "$new" "$GW_NAME"
+    gw_commit "$new" "gateway source $GW_NAME removed (its logs are no longer read)" "remove the gateway source $GW_NAME"
+    if [ -n "$container" ] && ! gw_container_used "$new" "$container"; then gw_revoke "$container" "$(gw_principal)"; fi
+    gw_finish
+}
+
+cmd_add_account_map() {
+    load_state
+    [ -n "$(gw_get "$GW_STATE" "GW_SOURCE_$MAP_SOURCE")" ] || die "--source must name a gateway source (see list-gateway-sources)"
+    [[ "$MAP_PROVIDER" =~ ^(anthropic|openai)$ ]] || usage_error "--provider must be anthropic or openai"
+    [ -n "$MAP_ACCOUNT" ] || usage_error "--account <workspace or project id> is required"
+    check_value --account "$MAP_ACCOUNT" '^[A-Za-z0-9_.:-]+$' "a workspace or project id"
+    local match="" v
+    for v in "model_id:$MAP_MODEL" "api_base:$MAP_API" "key_alias:$MAP_KEY_ALIAS"; do
+        [ -n "${v#*:}" ] || continue
+        check_value "--${v%%:*}" "${v#*:}" '^[A-Za-z0-9_.:/=-]+$' "a LiteLLM deployment id, endpoint or key alias"
+        match+="${match:+,}\"${v%%:*}\":\"$(json_escape "${v#*:}")\""
+    done
+    [ -n "$match" ] || usage_error "give what to match: --model-id, --api-base and/or --key-alias"
+    local entry="GW_MAP={\"source\":\"$MAP_SOURCE\",\"provider\":\"$MAP_PROVIDER\",\"account\":\"$MAP_ACCOUNT\",\"match\":{$match}}"
+    if [ -f "$GW_STATE" ] && grep -qxF -- "$entry" "$GW_STATE"; then
+        log_info "this account map entry is already there; nothing to change"
+        return 0
+    fi
+    gw_prepare
+    local new; new="$(private_file ai-exporter-state)"; cat "$GW_STATE" > "$new"
+    echo "$entry" >> "$new"
+    gw_commit "$new" "account map entry added for $MAP_SOURCE" "add an account map entry for $MAP_SOURCE"
+    gw_finish
+}
+
+cmd_list_gateway_sources() {
+    load_state
+    local name any=false prefix
+    for name in $(gw_names "$GW_STATE"); do
+        any=true; prefix="$(gw_get "$GW_STATE" "GW_PREFIX_$name")"
+        echo "$name: $(gw_get "$GW_STATE" "GW_SOURCE_$name" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p') logs at abfss://$(gw_get "$GW_STATE" "GW_BUCKET_$name")@$(gw_get "$GW_STATE" "GW_ACCOUNT_$name").dfs.core.windows.net/${prefix:+$prefix/}"
+        echo "    $(gw_get "$GW_STATE" "GW_SOURCE_$name")"
+    done
+    $any || { echo "no gateway sources (add one with add-gateway-source)"; return 0; }
+    sed -n 's/^GW_MAP=/    account map: /p' "$GW_STATE"
+}
+
+gw_revoke_all() {  # uninstall: remove every log container read access while the function's identity still exists
+    [ -f "$GW_STATE" ] || return 0
+    local principal container
+    principal="$(stack_output identityPrincipalId)"
+    [ -n "$principal" ] || return 0
+    for container in $(sed -n 's/^GW_CONTAINER_[a-z0-9-]*=//p' "$GW_STATE" | sort -u); do
+        gw_revoke "$container" "$principal"
+    done
 }
 
 # -- commands --------------------------------------------------------------------------------------------------------
@@ -471,6 +745,7 @@ cmd_uninstall() {
         read -r -p "Delete $what? Type yes: " answer
         [ "$answer" = "yes" ] || die "not deleted"
     fi
+    gw_revoke_all   # while the function's identity still exists
     if $DELETE_DATA; then
         log_step "deleting stack $STACK and everything in it"
         mutate stack group delete --name "$STACK" --resource-group "$RESOURCE_GROUP" --action-on-unmanage deleteAll --yes --output none \
@@ -494,7 +769,7 @@ cmd_uninstall() {
             || log_warn "the deleted Key Vault $vault could not be purged; Azure removes it after 7 days (a reinstall of the same stack needs it gone)"
     fi
     log_info "the resource group $RESOURCE_GROUP is kept; delete it yourself if it is no longer needed"
-    $DRY_RUN || rm -f "$STATE_FILE" "$PARAMS_STATE"
+    $DRY_RUN || rm -f "$STATE_FILE" "$PARAMS_STATE" "$GW_STATE"
 }
 
 main() {
@@ -503,8 +778,7 @@ main() {
     case "$cmd" in
         -h|--help|help) usage; exit 0 ;;
         install|upgrade|set-key|run-now|status|uninstall) ;;
-        add-gateway-source|set-gateway-source|remove-gateway-source|add-account-map|list-gateway-sources)
-            die "gateway sources are not available on Azure yet: they come in a later release (spec 147 Task 26a)" ;;
+        add-gateway-source|set-gateway-source|remove-gateway-source|add-account-map|list-gateway-sources) ;;
         "") usage; exit 2 ;;
         *) usage_error "unknown command '$cmd'" ;;
     esac
@@ -526,6 +800,25 @@ main() {
             --output-prefix) need_value "$@"; OUTPUT_PREFIX="$2"; shift 2 ;;
             --cloudpi-principal-id) need_value "$@"; CLOUDPI_PRINCIPAL="$2"; shift 2 ;;
             --expect-sha256) need_value "$@"; EXPECT_SHA="$2"; shift 2 ;;
+            --name) need_value "$@"; GW_NAME="$2"; shift 2 ;;
+            --type) need_value "$@"; GW_TYPE="$2"; shift 2 ;;
+            --storage-account) need_value "$@"; GW_ACCOUNT="$2"; shift 2 ;;
+            --container) need_value "$@"; GW_CONTAINER="$2"; shift 2 ;;
+            --prefix) [ $# -ge 2 ] || usage_error "--prefix needs a value"; GW_PREFIX="$2"; shift 2 ;;
+            --log-subscription) need_value "$@"; GW_LOG_SUB="$2"; shift 2 ;;
+            --no-person-ids) need_value "$@"; GW_NO_PERSON="$2"; shift 2 ;;
+            --anthropic-workspaces) need_value "$@"; ANT_WS="$2"; shift 2 ;;
+            --anthropic-keys) need_value "$@"; ANT_KEYS="$2"; shift 2 ;;
+            --anthropic-all) ANT_ALL=true; shift ;;
+            --openai-projects) need_value "$@"; OAI_PROJ="$2"; shift 2 ;;
+            --openai-keys) need_value "$@"; OAI_KEYS="$2"; shift 2 ;;
+            --openai-all) OAI_ALL=true; shift ;;
+            --source) need_value "$@"; MAP_SOURCE="$2"; shift 2 ;;
+            --provider) need_value "$@"; MAP_PROVIDER="$2"; shift 2 ;;
+            --account) need_value "$@"; MAP_ACCOUNT="$2"; shift 2 ;;
+            --model-id) need_value "$@"; MAP_MODEL="$2"; shift 2 ;;
+            --api-base) need_value "$@"; MAP_API="$2"; shift 2 ;;
+            --key-alias) need_value "$@"; MAP_KEY_ALIAS="$2"; shift 2 ;;
             --expect-template-sha256) need_value "$@"; EXPECT_TEMPLATE_SHA="$2"; shift 2 ;;
             --dry-run) DRY_RUN=true; shift ;;
             --yes) ASSUME_YES=true; shift ;;
@@ -543,6 +836,7 @@ main() {
     [ -z "$EXPECT_TEMPLATE_SHA" ] || check_value --expect-template-sha256 "$EXPECT_TEMPLATE_SHA" '^[0-9a-f]{64}$' "a SHA-256 (64 lowercase hex characters)"
     local base="${AI_EXPORTER_STATE_DIR:-$SCRIPT_DIR}/.cloudpi-ai-exporter-azure.$STACK"
     STATE_FILE="${AI_EXPORTER_STATE:-$base.state}"; PARAMS_STATE="${STATE_FILE%.state}.params.state"
+    GW_STATE="${STATE_FILE%.state}.gateway.state"
     case "$cmd" in
         install) cmd_install ;;
         upgrade) cmd_upgrade ;;
@@ -550,6 +844,11 @@ main() {
         run-now) cmd_run_now ;;
         status) cmd_status ;;
         uninstall) cmd_uninstall ;;
+        add-gateway-source) cmd_gateway_source add ;;
+        set-gateway-source) cmd_gateway_source set ;;
+        remove-gateway-source) cmd_remove_gateway_source ;;
+        add-account-map) cmd_add_account_map ;;
+        list-gateway-sources) cmd_list_gateway_sources ;;
     esac
 }
 

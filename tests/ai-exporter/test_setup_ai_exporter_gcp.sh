@@ -9,6 +9,7 @@ SCRIPT="$HERE/../../setup-ai-exporter-gcp.sh"
 ANT_KEY="sk-ant-admin01-test-only-not-a-real-key"
 OAI_KEY="sk-admin-test-only-not-a-real-key"
 BUCKET="cloudpi-ai-exporter-focus-acme-billing"
+BUILD_SA="cloudpi-ai-exporter-build@acme-billing.iam.gserviceaccount.com"
 JOB_SA="cloudpi-ai-exporter-job@acme-billing.iam.gserviceaccount.com"
 SCHED_SA="cloudpi-ai-exporter-sched@acme-billing.iam.gserviceaccount.com"
 PASS=0 FAIL=0 FAILED=()
@@ -88,14 +89,16 @@ t_bad_values_refused_before_any_gcloud_call() {
   expect "gcloud never called" [ ! -s "$FAKE_GCLOUD_LOG" ]
 }
 
-t_gateway_commands_say_not_on_gcp_yet() {
-  run add-gateway-source --name litellm
-  expect "refused" [ "$CODE" -ne 0 ] && expect "says not yet" grep -q "not available on GCP yet" <<< "$OUT"
-}
-
 t_signed_out_gcloud_refused() {
   touch "$D/signed-out"; install_ok
   expect "refused" [ "$CODE" -ne 0 ] && expect "says gcloud auth login" grep -q "gcloud auth login" <<< "$OUT"
+}
+
+t_a_token_sign_in_without_a_stored_credential_is_accepted() {   # an access token file, workload identity
+  touch "$D/token-only"; install_ok
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "names the configured account" grep -q "working as ci-deployer@acme-billing.iam.gserviceaccount.com" <<< "$OUT" &&
+  expect "the token is never shown" ! grep -q "ya29" <<< "$OUT"
 }
 
 t_no_project_is_a_clear_error() {
@@ -143,7 +146,7 @@ t_install_creates_everything_stores_keys_and_deploys_the_job() {
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
   expect "APIs enabled" log_has "services enable run.googleapis.com cloudbuild.googleapis.com" &&
   expect "job service account" [ -f "$D/sa-$JOB_SA" ] && expect "scheduler service account" [ -f "$D/sa-$SCHED_SA" ] &&
-  expect "private bucket" log_has "storage buckets create gs://$BUCKET --location us-central1 --uniform-bucket-level-access --public-access-prevention" &&
+  expect "private bucket" log_has "storage buckets create gs://$BUCKET --location us-central1 --labels managed-by=cloudpi-ai-exporter --uniform-bucket-level-access --public-access-prevention" &&
   expect "run logs expire" grep -q '"age": 90, "matchesPrefix": \["ai-billing/_runs/"\]' "$D/lifecycle.json" &&
   expect "job writes the bucket" grep -qF "serviceAccount:$JOB_SA roles/storage.objectAdmin" "$D/bucket-iam" &&
   expect "cloudpi only reads it" grep -qF "serviceAccount:cloudpi-reader@cloudpi-prod.iam.gserviceaccount.com roles/storage.objectViewer" "$D/bucket-iam" &&
@@ -152,7 +155,13 @@ t_install_creates_everything_stores_keys_and_deploys_the_job() {
   expect "anthropic key stored" [ "$(cat "$D/value-cloudpi-ai-exporter-anthropic-admin-key")" = "$ANT_KEY" ] &&
   expect "openai key stored" [ "$(cat "$D/value-cloudpi-ai-exporter-openai-admin-key")" = "$OAI_KEY" ] &&
   expect "deployed from the release source" grep -qx "Dockerfile" "$D/deployed-source" &&
-  expect "job settings" log_has "run jobs deploy cloudpi-ai-exporter --source" && log_has "--service-account $JOB_SA" &&
+  expect "built as the stack's own build account" log_has "builds submit" && log_has "--service-account projects/acme-billing/serviceAccounts/$BUILD_SA" &&
+  expect "charged to the install's project" log_has "--region us-central1 --billing-project acme-billing" &&
+  expect "which may only build" grep -qxF "serviceAccount:$BUILD_SA roles/cloudbuild.builds.builder" "$D/project-iam" &&
+  expect "image repository created" log_has "artifacts repositories create cloud-run-source-deploy --repository-format docker --location us-central1" &&
+  expect "the job runs the built image" [ "$(cat "$D/deployed-image")" = "$(cat "$D/built-image")" ] &&
+  grep -q "^us-central1-docker.pkg.dev/acme-billing/cloud-run-source-deploy/cloudpi-ai-exporter:" "$D/built-image" &&
+  expect "job settings" log_has "run jobs deploy cloudpi-ai-exporter --image" && log_has "--service-account $JOB_SA" &&
   log_has "--max-retries 0 --task-timeout 4h" &&
   expect "config for the job" env_has '"org_id": "44"' && env_has '"backfill_months": 3' &&
   env_has '"secret_name": "cloudpi-ai-exporter-anthropic-admin-key"' && env_has "OUTPUT_BUCKET: '$BUCKET'" && env_has "GCP_PROJECT: 'acme-billing'" &&
@@ -281,8 +290,27 @@ t_a_refused_monitoring_call_shows_googles_answer_and_never_the_token() {
 t_a_failed_deploy_names_the_build_account_and_its_role() {
   touch "$D/deploy-fails"
   install_ok
-  expect "fails" [ "$CODE" -ne 0 ] && expect "names the account" grep -q "compute@developer.gserviceaccount.com" <<< "$OUT" &&
-  expect "names the role" grep -q "roles/cloudbuild.builds.builder" <<< "$OUT"
+  expect "fails" [ "$CODE" -ne 0 ] && expect "names the account" grep -qF "$BUILD_SA" <<< "$OUT" &&
+  expect "names the role" grep -q "roles/cloudbuild.builds.builder" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "run jobs deploy"
+}
+
+t_a_failed_install_can_be_run_again() {   # live test 2026-12-02: the bucket was made, the build failed
+  touch "$D/deploy-fails"; install_ok
+  expect "first install failed" [ "$CODE" -ne 0 ] && expect "its bucket exists" [ -f "$D/bucket-$BUCKET" ] &&
+  rm -f "$D/deploy-fails" && install_ok
+  expect "the same install again works ($OUT)" [ "$CODE" -eq 0 ] && expect "bucket not created twice" [ "$(grep -c "storage buckets create gs://$BUCKET" "$FAKE_GCLOUD_LOG")" -eq 1 ]
+}
+
+t_a_project_without_default_service_accounts_still_builds() {   # live test 2026-12-02
+  install_ok
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "no --source deploy" ! log_has "run jobs deploy cloudpi-ai-exporter --source" &&
+  expect "no default account named" ! grep -q "compute@developer.gserviceaccount.com" "$FAKE_GCLOUD_LOG"
+}
+
+t_a_second_install_reuses_the_image_repository() {
+  install_ok; : > "$FAKE_GCLOUD_LOG"; install_ok
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "not created again" ! log_has "artifacts repositories create"
 }
 
 # ---- day to day ----
@@ -350,7 +378,8 @@ t_uninstall_keeps_the_focus_files_readable() {
   expect "schedule gone" [ ! -f "$D/schedule" ] && expect "job gone" [ ! -f "$D/job" ] &&
   expect "secrets gone" [ ! -f "$D/secret-cloudpi-ai-exporter-openai-admin-key" ] && [ ! -f "$D/secret-cloudpi-ai-exporter-anthropic-admin-key" ] &&
   expect "alert and channel deleted" grep -q "DELETE alertPolicies/222" "$D/monitoring.log" && grep -q "DELETE notificationChannels/111" "$D/monitoring.log" &&
-  expect "service accounts gone" [ ! -f "$D/sa-$JOB_SA" ] && [ ! -f "$D/sa-$SCHED_SA" ] &&
+  expect "service accounts gone" [ ! -f "$D/sa-$JOB_SA" ] && [ ! -f "$D/sa-$SCHED_SA" ] && [ ! -f "$D/sa-$BUILD_SA" ] &&
+  expect "build role removed" log_has "projects remove-iam-policy-binding acme-billing --member serviceAccount:$BUILD_SA --role roles/cloudbuild.builds.builder" &&
   expect "bucket kept" [ -f "$D/bucket-$BUCKET" ] && expect "says kept" grep -q "are kept, readable as before by CloudPi" <<< "$OUT" &&
   expect "state removed" [ ! -f "$STATE" ] && [ ! -f "$PARAMS" ]
 }
@@ -369,7 +398,166 @@ t_uninstall_dry_run_deletes_nothing() {
   expect "bucket still there" [ -f "$D/bucket-$BUCKET" ] && expect "state kept" [ -f "$STATE" ]
 }
 
+# ---- gateway sources (spec 147 Task 26a) ----
+
+LOGS="acme-llm-logs"
+GW_STATE_FILE() { echo "$T/.cloudpi-ai-exporter-gcp.cloudpi-ai-exporter.gateway.state"; }
+add_gw() { run add-gateway-source --name "${1:-litellm}" --type litellm --bucket "${2:-$LOGS}" "${@:3}"; }
+grants_on() { grep -c "^gcloud storage buckets add-iam-policy-binding gs://$1 --member serviceAccount:$JOB_SA --role roles/storage.objectViewer" "$FAKE_GCLOUD_LOG"; }
+revokes_on() { grep -c "^gcloud storage buckets remove-iam-policy-binding gs://$1 --member serviceAccount:$JOB_SA --role roles/storage.objectViewer" "$FAKE_GCLOUD_LOG"; }
+logs_bucket() { touch "$D/bucket-$1"; }
+
+t_gateway_commands_need_an_install() {
+  add_gw litellm "$LOGS" --openai-all
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says install first" grep -q "no install found" <<< "$OUT"
+}
+
+t_add_gateway_source_grants_the_bucket_and_updates_only_the_settings() {
+  install_ok --backfill-months 4; logs_bucket "$LOGS"; rm -f "$D/deployed-source"; : > "$FAKE_GCLOUD_LOG"
+  add_gw litellm "$LOGS" --prefix gateway-logs --openai-projects proj_1 --no-person-ids admin
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "read access on that bucket" [ "$(grants_on "$LOGS")" -eq 1 ] &&
+  expect "settings updated" [ -f "$D/updated" ] && expect "no new build" [ ! -f "$D/deployed-source" ] &&
+  expect "source in the config" env_has '"gateway_sources": [{"name":"litellm","type":"litellm","storage":"gcs","bucket":"acme-llm-logs","prefix":"gateway-logs","scope":{"openai":{"projects":["proj_1"]}},"no_person_ids":["admin"]}], "gateway_account_map": []}' &&
+  expect "other settings kept" env_has '"backfill_months": 4' &&
+  expect "saved for upgrades" grep -qF '"gateway_sources"' "$PARAMS" &&
+  expect "every call names the project" every_call_names_the_project &&
+  run list-gateway-sources
+  expect "listed" grep -q "litellm: litellm logs at gs://acme-llm-logs/gateway-logs/" <<< "$OUT"
+}
+
+t_the_config_with_a_gateway_is_valid_json() {
+  install_ok; logs_bucket "$LOGS"
+  add_gw litellm "$LOGS" --openai-all
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "valid JSON" python -c "import json, sys; line = [l for l in open(sys.argv[1]) if l.startswith('AI_EXPORTER_CONFIG')][0]; json.loads(line.split(': ', 1)[1].strip()[1:-1])" "$D/deployed-env.yaml"
+}
+
+t_gateway_values_refused_before_any_gcloud_call() {
+  install_ok; : > "$FAKE_GCLOUD_LOG"
+  add_gw litellm "gs://$LOGS" --openai-all
+  expect "gs:// refused" [ "$CODE" -eq 2 ] &&
+  add_gw litellm "$LOGS/folder" --openai-all
+  expect "a folder in the bucket name refused" [ "$CODE" -eq 2 ] && expect "points at --prefix" grep -q -- "--prefix" <<< "$OUT" &&
+  add_gw litellm "$LOGS"
+  expect "scope required" [ "$CODE" -eq 2 ] &&
+  add_gw litellm "$LOGS" --anthropic-all --anthropic-keys k1
+  expect "one scope per provider" [ "$CODE" -eq 2 ] &&
+  expect "gcloud never called" [ ! -s "$FAKE_GCLOUD_LOG" ]
+}
+
+t_a_bucket_that_cannot_be_seen_is_refused_before_any_change() {
+  install_ok; rm -f "$D/updated"
+  add_gw litellm "$LOGS" --openai-all
+  expect "refused" [ "$CODE" -ne 0 ] && expect "names it" grep -q "the bucket $LOGS was not found" <<< "$OUT" &&
+  expect "no grant" [ "$(grants_on "$LOGS")" -eq 0 ] && expect "no update" [ ! -f "$D/updated" ] &&
+  expect "nothing saved" [ ! -f "$(GW_STATE_FILE)" ]
+}
+
+t_a_refused_grant_changes_nothing() {
+  install_ok; logs_bucket "$LOGS"; touch "$D/iam-denied"; rm -f "$D/updated"
+  add_gw litellm "$LOGS" --openai-all
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says what is needed" grep -q "change its IAM policy" <<< "$OUT" &&
+  expect "no update" [ ! -f "$D/updated" ] && expect "nothing saved" [ ! -f "$(GW_STATE_FILE)" ]
+}
+
+t_overlapping_scopes_are_refused() {
+  install_ok; logs_bucket "$LOGS"; logs_bucket other-logs
+  add_gw one "$LOGS" --anthropic-workspaces wrkspc_1; expect "first ok ($OUT)" [ "$CODE" -eq 0 ] &&
+  add_gw two other-logs --anthropic-all
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says overlap" grep -q "overlap the gateway source one" <<< "$OUT" &&
+  add_gw three other-logs --openai-all
+  expect "another provider is fine ($OUT)" [ "$CODE" -eq 0 ]
+}
+
+t_set_moves_the_read_access_to_the_new_bucket() {
+  install_ok; logs_bucket "$LOGS"; logs_bucket new-logs
+  add_gw litellm "$LOGS" --openai-all
+  run set-gateway-source --name litellm --type litellm --bucket new-logs --openai-all
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "new bucket granted" [ "$(grants_on new-logs)" -eq 1 ] && expect "old bucket revoked" [ "$(revokes_on "$LOGS")" -eq 1 ] &&
+  expect "config has the new bucket" env_has '"bucket":"new-logs"'
+}
+
+t_remove_drops_the_source_its_account_map_and_its_read_access() {
+  install_ok; logs_bucket "$LOGS"
+  add_gw litellm "$LOGS" --openai-all
+  run add-account-map --source litellm --provider openai --account proj_1 --model-id gpt-prod
+  expect "map added ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "map in the config" env_has '"gateway_account_map": [{"source":"litellm","provider":"openai","account":"proj_1","match":{"model_id":"gpt-prod"}}]' &&
+  run remove-gateway-source --name litellm
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "no gateway in the config" ! env_has "gateway_sources" &&
+  expect "read access removed" [ "$(revokes_on "$LOGS")" -eq 1 ] &&
+  run list-gateway-sources
+  expect "none left" grep -q "no gateway sources" <<< "$OUT"
+}
+
+t_a_bucket_read_by_two_sources_keeps_its_access_until_the_last_goes() {
+  install_ok; logs_bucket "$LOGS"
+  add_gw one "$LOGS" --openai-all; add_gw two "$LOGS" --anthropic-all
+  run remove-gateway-source --name one
+  expect "kept ($OUT)" [ "$(revokes_on "$LOGS")" -eq 0 ] &&
+  run remove-gateway-source --name two
+  expect "removed with the last" [ "$(revokes_on "$LOGS")" -eq 1 ]
+}
+
+t_upgrade_keeps_the_gateway_sources() {
+  install_ok; logs_bucket "$LOGS"; add_gw litellm "$LOGS" --openai-all
+  make_release ai-exporter-1.1.0 1.1.0
+  run upgrade ai-exporter-1.1.0
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "source still there" env_has '"name":"litellm"'
+}
+
+t_reinstall_keeps_the_gateway_sources() {
+  install_ok; logs_bucket "$LOGS"; add_gw litellm "$LOGS" --openai-all
+  install_ok --backfill-months 6
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "source still there" env_has '"name":"litellm"' &&
+  expect "new setting" env_has '"backfill_months": 6'
+}
+
+t_uninstall_removes_the_log_read_access_before_the_service_account() {
+  install_ok; logs_bucket "$LOGS"; add_gw litellm "$LOGS" --openai-all
+  run uninstall --yes
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "revoked" [ "$(revokes_on "$LOGS")" -eq 1 ] &&
+  expect "before the account goes" [ "$(grep -n "^gcloud storage buckets remove-iam-policy-binding gs://$LOGS" "$FAKE_GCLOUD_LOG" | cut -d: -f1)" -lt "$(grep -n "^gcloud iam service-accounts delete $JOB_SA" "$FAKE_GCLOUD_LOG" | cut -d: -f1)" ] &&
+  expect "gateway state removed" [ ! -f "$(GW_STATE_FILE)" ]
+}
+
+t_gateway_dry_run_changes_nothing() {
+  install_ok; logs_bucket "$LOGS"; rm -f "$D/updated"
+  add_gw litellm "$LOGS" --openai-all --dry-run
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "no grant" [ "$(grants_on "$LOGS")" -eq 0 ] &&
+  expect "no update" [ ! -f "$D/updated" ] && expect "nothing saved" [ ! -f "$(GW_STATE_FILE)" ] &&
+  expect "shows the config" grep -q "gateway_sources" <<< "$OUT"
+}
+
 # ---- runner ----
+# ---------- review 2026-12-04: gateway commands ----------
+
+t_gateway_projects_and_keys_of_one_provider_are_refused() {
+  install_ok; logs_bucket "$LOGS"; logs_bucket other-logs; add_gw litellm "$LOGS" --openai-projects proj_1
+  add_gw keys-gw other-logs --openai-keys key_in_proj_1
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says same kind of scope" grep -q "same kind of scope" <<< "$OUT"
+}
+
+t_the_same_account_map_entry_twice_changes_nothing() {
+  install_ok; logs_bucket "$LOGS"; add_gw litellm "$LOGS" --openai-projects proj_1
+  run add-account-map --source litellm --provider openai --account proj_1 --model-id dep-1
+  expect "added ($OUT)" [ "$CODE" -eq 0 ] && rm -f "$D/updated" &&
+  run add-account-map --source litellm --provider openai --account proj_1 --model-id dep-1
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "says already there" grep -q "already there" <<< "$OUT" &&
+  expect "no settings update" [ ! -f "$D/updated" ]
+}
+
+t_a_failed_settings_update_takes_back_the_read_access_just_given() {
+  install_ok; logs_bucket "$LOGS"; touch "$D/update-fails"; : > "$FAKE_GCLOUD_LOG"
+  add_gw litellm "$LOGS" --openai-projects proj_1
+  expect "failed" [ "$CODE" -ne 0 ] && expect "granted first" [ "$(grants_on "$LOGS")" -eq 1 ] &&
+  expect "then removed" grep -q "remove-iam-policy-binding gs://$LOGS" "$FAKE_GCLOUD_LOG" &&
+  expect "says so" grep -q "removing the read access just given" <<< "$OUT"
+}
+
 # ---------- review 2026-12-04: each stack's own secrets ----------
 
 t_two_stacks_in_one_project_keep_their_own_keys() {

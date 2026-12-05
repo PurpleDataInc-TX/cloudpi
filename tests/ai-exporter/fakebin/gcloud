@@ -15,16 +15,19 @@ case "$args" in
       echo $(( $(cat "$D/iam-not-yet") - 1 )) > "$D/iam-not-yet"
       echo "ERROR: (gcloud) INVALID_ARGUMENT: Service account $(arg_after --member "$@") does not exist." >&2; exit 1
     fi ;;&
-  "auth list"*) [ -f "$D/signed-out" ] || echo "installer@acme.example" ;;
-  "auth print-access-token"*) echo "ya29.fake-token-not-real" ;;
+  "auth list"*) [ -f "$D/signed-out" ] || [ -f "$D/token-only" ] || echo "installer@acme.example" ;;
+  "auth print-access-token"*) [ -f "$D/signed-out" ] && exit 1; echo "ya29.fake-token-not-real" ;;
+  "config get-value account"*) [ -f "$D/token-only" ] && echo "ci-deployer@acme-billing.iam.gserviceaccount.com" || echo "(unset)" ;;
   "config get-value project"*) [ -f "$D/no-project" ] && echo "(unset)" || echo "acme-billing" ;;
   "projects describe"*) [ -f "$D/no-access" ] && { echo "ERROR: (gcloud.projects.describe) PERMISSION_DENIED" >&2; exit 1; }; echo "acme-billing" ;;
   "services enable"*) [ -f "$D/no-billing" ] && { echo "ERROR: FAILED_PRECONDITION: Billing account not found" >&2; exit 1; }; : ;;
   "iam service-accounts describe"*) [ -f "$D/sa-$4" ] || exit 1; echo ok ;;
   "iam service-accounts create"*) touch "$D/sa-$4@acme-billing.iam.gserviceaccount.com" ;;
   "iam service-accounts delete"*) rm -f "$D/sa-$4" ;;
-  "storage buckets describe"*) [ -f "$D/bucket-${4#gs://}" ] || exit 1; echo "${4#gs://}" ;;
-  "storage buckets create"*) touch "$D/bucket-${4#gs://}" ;;
+  "storage buckets describe"*)   # the bucket file holds its managed-by label
+    [ -f "$D/bucket-${4#gs://}" ] || exit 1
+    if [[ "$args" == *labels.managed-by* ]]; then cat "$D/bucket-${4#gs://}"; else echo "${4#gs://}"; fi ;;
+  "storage buckets create"*) label="$(arg_after --labels "$@")"; echo "${label#managed-by=}" > "$D/bucket-${4#gs://}" ;;
   "storage buckets update"*) cp "$(arg_after --lifecycle-file "$@")" "$D/lifecycle.json" ;;
   "storage buckets add-iam-policy-binding"*) echo "$(arg_after --member "$@") $(arg_after --role "$@")" >> "$D/bucket-iam" ;;
   "storage buckets remove-iam-policy-binding"*) : ;;
@@ -41,10 +44,18 @@ case "$args" in
     [ -f "$D/secret-broken" ] && { echo "ERROR: (gcloud.secrets.versions.add) NOT_FOUND" >&2; exit 1; }
     src="$(arg_after --data-file "$@")"; cp "$src" "$D/value-$4"; echo "$src" > "$D/last-key-path" ;;
   "secrets delete"*) rm -f "$D/secret-$3" ;;
+  "builds submit"*)
+    [ -f "$D/deploy-fails" ] && { echo "ERROR: (gcloud.builds.submit) build failed; check build logs for details" >&2; exit 1; }
+    ls -A "$3" > "$D/deployed-source"; arg_after --tag "$@" > "$D/built-image" ;;
+  "artifacts repositories describe"*) [ -f "$D/repo" ] || exit 1; echo "cloud-run-source-deploy" ;;
+  "artifacts repositories create"*) touch "$D/repo" ;;
+  "projects add-iam-policy-binding"*) echo "$(arg_after --member "$@") $(arg_after --role "$@")" >> "$D/project-iam" ;;
   "run jobs deploy"*)
-    [ -f "$D/deploy-fails" ] && { echo "ERROR: (gcloud.run.jobs.deploy) Build failed" >&2; exit 1; }
-    src="$(arg_after --source "$@")"; ls -A "$src" > "$D/deployed-source"
+    arg_after --image "$@" > "$D/deployed-image"
     cp "$(arg_after --env-vars-file "$@")" "$D/deployed-env.yaml"; touch "$D/job" ;;
+  "run jobs update"*)   # a settings-only change: the same image, the new environment
+    [ -f "$D/update-fails" ] && { echo "ERROR: (gcloud.run.jobs.update) NOT_FOUND" >&2; exit 1; }
+    cp "$(arg_after --env-vars-file "$@")" "$D/deployed-env.yaml"; touch "$D/updated" ;;
   "run jobs add-iam-policy-binding"*) echo "$(arg_after --member "$@") $(arg_after --role "$@")" >> "$D/job-iam" ;;
   "run jobs execute"*) touch "$D/executed" ;;
   "run jobs executions list"*) echo "NAME  COMPLETED  SUCCEEDED  FAILED"; echo "cloudpi-ai-exporter-abc12  2026-11-22T06:04:01Z  1  0" ;;
