@@ -162,6 +162,19 @@ see (calls made around it) stay in one more row with no slice, so the rows still
 The run log's `gateway` block shows the coverage per day, the files read, and any source that could not be read: its
 lines are written unsplit in that run, and the month's next run splits them again.
 
+How to read the `gateway` block:
+
+| Field | What it counts |
+|---|---|
+| `days[]`: `billed_tokens`, `logged_tokens_matched`, `coverage` | The whole day, every run: tokens on the bill, tokens the gateway logged for them, and their ratio |
+| `sources[]`: `files_listed` | The log files the source has for the month's days now |
+| `sources[]`: `files_read`, `lines_read`, `lines_kept` | Only what **this run** read. The exporter keeps each day's token totals (in `_state/`) and reads a log file again only when it is new or changed, so a run after one with no new logs shows `0` here while the days still show their full coverage |
+| `sources[]`: `days_retotalled` | The days this run counted again from the logs (empty: every day came from the kept totals) |
+| `sources[]`: `catching_up`, `days_deferred` | Days left for the next run, when the logs were too many for one run |
+
+A month with no usage is still written, with `row_count` 0 in its manifest: it means the month was read and is empty,
+not that it is missing.
+
 **Why not LiteLLM's own FOCUS export?** It prices calls with LiteLLM's price list, not your bill (no discounts, batch
 or cache pricing as billed), so it does not add up to the invoice. The exporter uses only the token counts from the
 logs and keeps the cost from the bill.
