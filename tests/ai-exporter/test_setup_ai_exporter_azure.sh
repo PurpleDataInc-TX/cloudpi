@@ -507,6 +507,30 @@ t_gateway_dry_run_changes_nothing() {
 }
 
 # ---- runner ----
+# ---------- review 2026-12-04 ----------
+
+t_gateway_projects_and_keys_of_one_provider_are_refused() {
+  install_ok && add_gw litellm litellm-logs --openai-projects proj_1
+  add_gw keys-gw other-logs --openai-keys key_in_proj_1
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says same kind of scope" grep -q "same kind of scope" <<< "$OUT"
+}
+
+t_the_same_account_map_entry_twice_changes_nothing() {
+  install_ok && add_gw litellm litellm-logs --openai-projects proj_1
+  run add-account-map --source litellm --provider openai --account proj_1 --model-id dep-1
+  expect "added ($OUT)" [ "$CODE" -eq 0 ] && : > "$FAKE_AZ_LOG" &&
+  run add-account-map --source litellm --provider openai --account proj_1 --model-id dep-1
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "says already there" grep -q "already there" <<< "$OUT" &&
+  expect "no redeploy" ! log_has "stack group create"
+}
+
+t_a_failed_redeploy_takes_back_the_read_access_just_given() {
+  install_ok; touch "$FAKE_AZ_DIR/deploy-fails"; : > "$FAKE_AZ_LOG"
+  add_gw litellm litellm-logs --openai-projects proj_1
+  expect "failed" [ "$CODE" -ne 0 ] && expect "granted first" log_has "role assignment create" &&
+  expect "then removed" log_has "role assignment delete" && expect "says so" grep -q "removing the read access just given" <<< "$OUT"
+}
+
 TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
 for t in $TESTS; do
   if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi

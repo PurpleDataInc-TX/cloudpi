@@ -533,6 +533,31 @@ t_gateway_dry_run_changes_nothing() {
 }
 
 # ---- runner ----
+# ---------- review 2026-12-04: gateway commands ----------
+
+t_gateway_projects_and_keys_of_one_provider_are_refused() {
+  install_ok; logs_bucket "$LOGS"; logs_bucket other-logs; add_gw litellm "$LOGS" --openai-projects proj_1
+  add_gw keys-gw other-logs --openai-keys key_in_proj_1
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says same kind of scope" grep -q "same kind of scope" <<< "$OUT"
+}
+
+t_the_same_account_map_entry_twice_changes_nothing() {
+  install_ok; logs_bucket "$LOGS"; add_gw litellm "$LOGS" --openai-projects proj_1
+  run add-account-map --source litellm --provider openai --account proj_1 --model-id dep-1
+  expect "added ($OUT)" [ "$CODE" -eq 0 ] && rm -f "$D/updated" &&
+  run add-account-map --source litellm --provider openai --account proj_1 --model-id dep-1
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "says already there" grep -q "already there" <<< "$OUT" &&
+  expect "no settings update" [ ! -f "$D/updated" ]
+}
+
+t_a_failed_settings_update_takes_back_the_read_access_just_given() {
+  install_ok; logs_bucket "$LOGS"; touch "$D/update-fails"; : > "$FAKE_GCLOUD_LOG"
+  add_gw litellm "$LOGS" --openai-projects proj_1
+  expect "failed" [ "$CODE" -ne 0 ] && expect "granted first" [ "$(grants_on "$LOGS")" -eq 1 ] &&
+  expect "then removed" grep -q "remove-iam-policy-binding gs://$LOGS" "$FAKE_GCLOUD_LOG" &&
+  expect "says so" grep -q "removing the read access just given" <<< "$OUT"
+}
+
 TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
 for t in $TESTS; do
   if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi

@@ -51,7 +51,8 @@ log_done() {  # log_done <what was done> <what a dry run would do>: a dry run ne
     if $DRY_RUN; then [ -z "$2" ] || echo "  (dry run) would $2"; else [ -z "$1" ] || log_info "$1"; fi
 }
 log_dry_run_end() { log_info "dry run finished: nothing was changed. Run the same command without --dry-run to apply it."; }
-die() { log_error "$1"; exit 1; }
+ON_FAIL=""   # a function to undo a half-done change before exiting (review 2026-12-04)
+die() { log_error "$1"; if [ -n "$ON_FAIL" ]; then local undo="$ON_FAIL"; ON_FAIL=""; "$undo"; fi; exit 1; }
 usage_error() { log_error "$1"; echo "Run ./setup-ai-exporter-azure.sh --help for the options." >&2; exit 2; }
 
 # Every az call names the subscription (never the CLI's changing default). Reads change nothing and always run;
@@ -407,7 +408,9 @@ gw_scope_json() {  # gw_scope_json <provider> <rule>
 gw_overlaps() {  # gw_overlaps <rule a> <rule b>: true when two scopes of one provider share a bill line
     local a="$1" b="$2" x
     [ "$a" = "all" ] || [ "$b" = "all" ] && return 0
-    [ "${a%%:*}" = "${b%%:*}" ] || return 1
+    # workspaces / projects on one source and API keys on another can't be told apart: a key may belong to that
+    # workspace or project, and the bill line would then be split twice (review, 2026-12-04). So they count as overlapping.
+    [ "${a%%:*}" = "${b%%:*}" ] || return 0
     local IFS=','
     for x in ${a#*:}; do [[ ",${b#*:}," == *",$x,"* ]] && return 0; done
     return 1
@@ -458,6 +461,11 @@ gw_grant() {  # gw_grant <container id>: the function may read that container (o
         --role "$BLOB_READER_ROLE" --scope "$1" --output none \
         || die "could not let the function read the container $1: you need Owner or User Access Administrator on its storage account"
     log_done "the function may read ${1##*/storageAccounts/} (Storage Blob Data Reader)" "let the function read ${1##*/storageAccounts/} (Storage Blob Data Reader)"
+}
+
+gw_undo_grant() {  # the settings were not changed: remove the read access just given (no saved state records it)
+    log_warn "the settings were not changed: removing the read access just given to ${GW_UNDO##*/storageAccounts/}"
+    gw_revoke "$GW_UNDO" "$(gw_principal)"
 }
 
 gw_revoke() {  # gw_revoke <container id> <principal>: remove that read access again
@@ -521,7 +529,7 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
             local mine; [ "$p" = anthropic ] && mine="$ant" || mine="$oai"
             other="$(gw_get "$new" "GW_SCOPE_${name}_$p")"
             [ -z "$mine" ] || [ -z "$other" ] || ! gw_overlaps "$mine" "$other" \
-                || die "the $p scope of $GW_NAME would overlap the gateway source $name: a bill line may be split by one gateway only"
+                || die "the $p scope of $GW_NAME would overlap the gateway source $name: a bill line may be split by one gateway only (two sources of one provider also need the same kind of scope: workspaces / projects, or API keys)"
         done
     done
     local scope="" json
@@ -535,8 +543,10 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
       [ -z "$ant" ] || echo "GW_SCOPE_${GW_NAME}_anthropic=$ant"
       [ -z "$oai" ] || echo "GW_SCOPE_${GW_NAME}_openai=$oai"; } >> "$new"
     gw_grant "$container_id"             # first, so the first run with the new settings may already read
+    if ! gw_container_used "$GW_STATE" "$container_id" 2>/dev/null; then GW_UNDO="$container_id"; ON_FAIL=gw_undo_grant; fi
     local done_word="added"; [ "$mode" = add ] || done_word="changed"
     gw_commit "$new" "gateway source $GW_NAME $done_word" "$mode the gateway source $GW_NAME"
+    ON_FAIL=""
     if [ -n "$old_container" ] && [ "$old_container" != "$container_id" ] && ! gw_container_used "$new" "$old_container"; then
         gw_revoke "$old_container" "$(gw_principal)"
     fi
@@ -569,9 +579,14 @@ cmd_add_account_map() {
         match+="${match:+,}\"${v%%:*}\":\"$(json_escape "${v#*:}")\""
     done
     [ -n "$match" ] || usage_error "give what to match: --model-id, --api-base and/or --key-alias"
+    local entry="GW_MAP={\"source\":\"$MAP_SOURCE\",\"provider\":\"$MAP_PROVIDER\",\"account\":\"$MAP_ACCOUNT\",\"match\":{$match}}"
+    if [ -f "$GW_STATE" ] && grep -qxF -- "$entry" "$GW_STATE"; then
+        log_info "this account map entry is already there; nothing to change"
+        return 0
+    fi
     gw_prepare
     local new; new="$(private_file ai-exporter-state)"; cat "$GW_STATE" > "$new"
-    echo "GW_MAP={\"source\":\"$MAP_SOURCE\",\"provider\":\"$MAP_PROVIDER\",\"account\":\"$MAP_ACCOUNT\",\"match\":{$match}}" >> "$new"
+    echo "$entry" >> "$new"
     gw_commit "$new" "account map entry added for $MAP_SOURCE" "add an account map entry for $MAP_SOURCE"
     gw_finish
 }
