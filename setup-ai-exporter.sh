@@ -5,8 +5,8 @@
 # Installs the AI billing exporter in YOUR AWS account: one Lambda that collects Anthropic (Claude) and OpenAI cost and
 # usage every day, converts it to FOCUS 1.5 and writes it to a new private S3 bucket. See AI-BILLING-EXPORTER.md.
 #
-#   ./setup-ai-exporter.sh install --release ai-exporter-1.0.0 --org-id 44
-#   ./setup-ai-exporter.sh upgrade ai-exporter-1.1.0
+#   ./setup-ai-exporter.sh install --release ai-exporter-0.4.0 --org-id 44
+#   ./setup-ai-exporter.sh upgrade ai-exporter-0.4.1
 #   ./setup-ai-exporter.sh set-key openai        # store a new admin key (key rotation)
 #   ./setup-ai-exporter.sh run-now               # start today's run now
 #   ./setup-ai-exporter.sh status
@@ -72,7 +72,7 @@ Commands
   uninstall          delete the stack; the bucket with the FOCUS files is kept unless --delete-data
 
 Install options
-  --release <tag>              REQUIRED. GitHub Release of cloudpi to install, for example ai-exporter-1.0.0
+  --release <tag>              REQUIRED. GitHub Release of cloudpi to install, for example ai-exporter-0.4.0
   --org-id <id>                REQUIRED. Your CloudPi organization id
   --providers <list>           anthropic,openai (default), anthropic or openai
   --region <region>            AWS region (default: AWS_REGION or the AWS CLI's region)
@@ -91,15 +91,22 @@ Install options
                                install/upgrade only a template with this SHA-256 (use both pins together)
 
 Gateway sources (split each bill line per team / user by LLM-gateway logs; see AI-BILLING-EXPORTER.md)
-  add-gateway-source     read a gateway's logs: --name <name> --type litellm|cloudpi_record --bucket <log bucket>
+  add-gateway-source     read a gateway's logs: --name <name> --type litellm|langfuse|cloudpi_record --bucket <log bucket>
                          --prefix <folder, LiteLLM's s3_path> and a scope: which bill lines it may split, one per provider:
                            --openai-projects <ids> | --openai-keys <ids> | --openai-all
                            --anthropic-workspaces <ids> | --anthropic-keys <ids> | --anthropic-all
                          optional: --kms-key-arn <arn> (an SSE-KMS log bucket), --no-person-ids <ids>
+                         --type langfuse (a Langfuse AI Gateway's Blob Storage export, JSONL): --prefix is the
+                         export's prefix and project id (<prefix>/<project id>), and every LLM connection that bills
+                         directly to OpenAI or Anthropic:
+                           --connection <connection name>=openai|anthropic   (repeat it for each connection)
+                         optional: --agent-key <key metadata field naming the agent> (default agent),
+                         --slice-keys <key metadata fields to keep, comma-separated> (default all)
   set-gateway-source     the same options: replace a source's settings
   remove-gateway-source  --name <name>: stop reading it and remove its read access
   add-account-map        --source <name> --provider anthropic|openai --account <workspace or project id>
-                         and --model-id / --api-base / --key-alias: which gateway calls belong to which account
+                         and --model-id / --api-base / --key-alias (LiteLLM) or --connection <name> (Langfuse):
+                         which gateway calls belong to which account
   list-gateway-sources   the sources and account map of this install
   These change only the gateway settings of the stack (the same template and code), and keep the other settings.
 
@@ -150,7 +157,7 @@ aws_path() {  # a path the AWS CLI can open: on Windows (Git Bash) the CLI is a 
 # Downloads release <tag> into $WORK_ROOT/<tag> and checks the zip and the template against the manifest's SHA-256s.
 fetch_release() {
     local tag="$1" base dir manifest zip_file template_file got want
-    [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "release '$tag' is not a valid tag (for example ai-exporter-1.0.0)"
+    [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "release '$tag' is not a valid tag (for example ai-exporter-0.4.0)"
     base="$RELEASE_BASE/$tag"; dir="$WORK_ROOT/$tag"
     mkdir -p "$dir"
     log_info "downloading release $tag from $base"
@@ -327,12 +334,39 @@ show_plan() {  # a dry run of today's plan: which provider-months the next run w
 GW_NAME="" GW_TYPE="" GW_BUCKET="" GW_PREFIX="" GW_KMS="" GW_NO_PERSON=""
 ANT_WS="" ANT_KEYS="" ANT_ALL=false OAI_PROJ="" OAI_KEYS="" OAI_ALL=false
 MAP_SOURCE="" MAP_PROVIDER="" MAP_ACCOUNT="" MAP_MODEL="" MAP_API="" MAP_KEY_ALIAS=""
+GW_CONNECTIONS="" GW_AGENT_KEY="" GW_SLICE_KEYS=""
 GW_ID_LIST='^[A-Za-z0-9_.:-]+(,[A-Za-z0-9_.:-]+)*$'
 
 json_list() {  # json_list a,b,c -> ["a","b","c"]
     local out="" item IFS=','
     for item in $1; do out+="${out:+,}\"$(json_escape "$item")\""; done
     printf '[%s]' "$out"
+}
+
+GW_CONN_NAME='^[A-Za-z0-9_.:-]{1,128}$'
+gw_langfuse_json() {  # gw_langfuse_json: a langfuse source's own block, from --connection, --agent-key, --slice-keys
+    [ -n "$GW_CONNECTIONS" ] || usage_error "--connection <LLM connection name>=openai|anthropic is required for --type langfuse: every Langfuse connection that bills directly to OpenAI or Anthropic (repeat it for each)"
+    local conns="" seen="," item name provider items
+    IFS=',' read -r -a items <<< "$GW_CONNECTIONS"
+    for item in "${items[@]}"; do
+        name="${item%=*}"; provider="${item##*=}"
+        [[ "$item" == *=* && "$provider" =~ ^(openai|anthropic)$ ]] \
+            || usage_error "--connection must be <connection name>=openai or <connection name>=anthropic (got '$item')"
+        check_value --connection "$name" "$GW_CONN_NAME" "a Langfuse LLM connection name (letters, digits, '_', '.', ':', '-')"
+        [[ "$seen" != *",$name,"* ]] || usage_error "--connection $name is given twice"
+        seen+="$name,"
+        conns+="${conns:+,}\"$name\":\"$provider\""
+    done
+    local out="{\"connections\":{$conns}"
+    if [ -n "$GW_AGENT_KEY" ]; then
+        check_value --agent-key "$GW_AGENT_KEY" '^[A-Za-z0-9_.-]{1,128}$' "a key metadata field name"
+        out+=",\"agent_key\":\"$GW_AGENT_KEY\""
+    fi
+    if [ -n "$GW_SLICE_KEYS" ]; then
+        check_value --slice-keys "$GW_SLICE_KEYS" '^[A-Za-z0-9_.-]+(,[A-Za-z0-9_.-]+)*$' "a comma-separated list of key metadata field names"
+        out+=",\"slice_keys\":$(json_list "$GW_SLICE_KEYS")"
+    fi
+    printf '%s}' "$out"
 }
 
 gw_scope_rule() {  # gw_scope_rule <provider> <ids for workspaces/projects> <key ids> <all?>: prints kind:ids, or ""
@@ -445,7 +479,14 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
     load_state
     [ -n "$GW_NAME" ] || usage_error "--name <name> is required"
     check_value --name "$GW_NAME" '^[a-z0-9][a-z0-9-]{0,39}$' "lower-case letters, digits and '-', at most 40 characters"
-    [[ "$GW_TYPE" =~ ^(litellm|cloudpi_record)$ ]] || usage_error "--type must be litellm or cloudpi_record (got '$GW_TYPE')"
+    [[ "$GW_TYPE" =~ ^(litellm|langfuse|cloudpi_record)$ ]] || usage_error "--type must be litellm, langfuse or cloudpi_record (got '$GW_TYPE')"
+    local lf_json=""
+    if [ "$GW_TYPE" = langfuse ]; then
+        [ -n "$GW_PREFIX" ] || usage_error "--prefix <export prefix>/<Langfuse project id> is required for --type langfuse"
+        lf_json="$(gw_langfuse_json)" || exit $?
+    else
+        [ -z "$GW_CONNECTIONS$GW_AGENT_KEY$GW_SLICE_KEYS" ] || usage_error "--connection, --agent-key and --slice-keys are for --type langfuse only"
+    fi
     [ -n "$GW_BUCKET" ] || usage_error "--bucket <log bucket> is required"
     check_value --bucket "$GW_BUCKET" '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$' "an S3 bucket name"
     [ -n "$GW_PREFIX" ] || usage_error "--prefix <folder> is required: LiteLLM's s3_path (the exporter may read only inside it)"
@@ -459,10 +500,32 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
     local exists; exists="$(gw_get "$STATE_FILE" "GW_SOURCE_$GW_NAME")"
     [ "$mode" = add ] && [ -n "$exists" ] && die "a gateway source $GW_NAME already exists: use set-gateway-source to change it"
     [ "$mode" = set ] && [ -z "$exists" ] && die "there is no gateway source $GW_NAME: use add-gateway-source"
+    if [ "$mode" = set ]; then   # an account map matches on its kind's own fields: keep the kind while it has one
+        local old_type; old_type="$(printf '%s' "$exists" | sed -n 's/^{"name":"[^"]*","type":"\([^"]*\)".*/\1/p')"
+        if [ "$old_type" != "$GW_TYPE" ] && { [ "$old_type" = langfuse ] || [ "$GW_TYPE" = langfuse ]; } \
+            && grep -q "^GW_MAP={\"source\":\"$GW_NAME\"," "$STATE_FILE"; then
+            die "$GW_NAME has account-map entries for a $old_type source: to make it a $GW_TYPE source, remove it (remove-gateway-source) and add it again"
+        fi
+    fi
     need_tool aws
     WORKDIR="$(mktemp -d)"
     local new name other; new="$(private_file ai-exporter-state)"; cat "$STATE_FILE" > "$new"
     gw_drop "$new" "$GW_NAME" keep-map   # changing a source keeps its account map; remove-gateway-source drops it
+    if [ "$GW_TYPE" = langfuse ]; then   # keep only the account-map entries of connections still listed, under the same provider (review 2026-12-04)
+        local line conn prov kept; kept="$(private_file ai-exporter-state)"
+        while IFS= read -r line || [ -n "$line" ]; do
+            if [[ "$line" == "GW_MAP={\"source\":\"$GW_NAME\","* ]]; then
+                conn="$(printf '%s' "$line" | sed -n 's/.*"connection":"\([^"]*\)".*/\1/p')"
+                prov="$(printf '%s' "$line" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')"
+                if [[ ",$GW_CONNECTIONS," != *",$conn=$prov,"* ]]; then
+                    log_warn "the account map entry for connection $conn ($prov) is removed: $GW_NAME no longer lists that connection under $prov" >&2   # not into the state file being written
+                    continue
+                fi
+            fi
+            printf '%s\n' "$line"
+        done < "$new" > "$kept"
+        cat "$kept" > "$new"
+    fi
     for name in $(gw_names "$new"); do
         for p in anthropic openai; do
             local mine; [ "$p" = anthropic ] && mine="$ant" || mine="$oai"
@@ -477,6 +540,7 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
     json="{\"name\":\"$GW_NAME\",\"type\":\"$GW_TYPE\",\"storage\":\"s3\",\"bucket\":\"$GW_BUCKET\",\"prefix\":\"$GW_PREFIX\",\"scope\":{$scope}"
     [ -z "$GW_KMS" ] || json+=",\"kms_key_arn\":\"$GW_KMS\""
     [ -z "$GW_NO_PERSON" ] || json+=",\"no_person_ids\":$(json_list "$GW_NO_PERSON")"
+    [ -z "$lf_json" ] || json+=",\"langfuse\":$lf_json"
     json+="}"
     { echo "GW_SOURCE_$GW_NAME=$json"; echo "GW_BUCKET_$GW_NAME=$GW_BUCKET"; echo "GW_PREFIX_$GW_NAME=$GW_PREFIX"
       [ -z "$GW_KMS" ] || echo "GW_KMS_$GW_NAME=$GW_KMS"
@@ -504,13 +568,24 @@ cmd_add_account_map() {
     [[ "$MAP_PROVIDER" =~ ^(anthropic|openai)$ ]] || usage_error "--provider must be anthropic or openai"
     [ -n "$MAP_ACCOUNT" ] || usage_error "--account <workspace or project id> is required"
     check_value --account "$MAP_ACCOUNT" '^[A-Za-z0-9_.:-]+$' "a workspace or project id"
-    local match="" v
-    for v in "model_id:$MAP_MODEL" "api_base:$MAP_API" "key_alias:$MAP_KEY_ALIAS"; do
-        [ -n "${v#*:}" ] || continue
-        check_value "--${v%%:*}" "${v#*:}" '^[A-Za-z0-9_.:/=-]+$' "a LiteLLM deployment id, endpoint or key alias"
-        match+="${match:+,}\"${v%%:*}\":\"$(json_escape "${v#*:}")\""
-    done
-    [ -n "$match" ] || usage_error "give what to match: --model-id, --api-base and/or --key-alias"
+    local match="" v kind
+    kind="$(gw_get "$STATE_FILE" "GW_SOURCE_$MAP_SOURCE" | sed -n 's/^{"name":"[^"]*","type":"\([^"]*\)".*/\1/p')"
+    if [ "$kind" = langfuse ]; then
+        [ -z "$MAP_MODEL$MAP_API$MAP_KEY_ALIAS" ] || usage_error "$MAP_SOURCE is a langfuse source: match its calls with --connection <LLM connection name>"
+        [ -n "$GW_CONNECTIONS" ] || usage_error "give what to match: --connection <LLM connection name> ($MAP_SOURCE is a langfuse source)"
+        check_value --connection "$GW_CONNECTIONS" "$GW_CONN_NAME" "one Langfuse LLM connection name"
+        gw_get "$STATE_FILE" "GW_SOURCE_$MAP_SOURCE" | grep -qF "\"$GW_CONNECTIONS\":\"$MAP_PROVIDER\"" \
+            || usage_error "--connection $GW_CONNECTIONS is not one of $MAP_SOURCE's connections billing to $MAP_PROVIDER (see list-gateway-sources)"
+        match="\"connection\":\"$GW_CONNECTIONS\""
+    else
+        [ -z "$GW_CONNECTIONS" ] || usage_error "--connection is for a langfuse source: match $MAP_SOURCE's calls with --model-id, --api-base and/or --key-alias"
+        for v in "model_id:$MAP_MODEL" "api_base:$MAP_API" "key_alias:$MAP_KEY_ALIAS"; do
+            [ -n "${v#*:}" ] || continue
+            check_value "--${v%%:*}" "${v#*:}" '^[A-Za-z0-9_.:/=-]+$' "a LiteLLM deployment id, endpoint or key alias"
+            match+="${match:+,}\"${v%%:*}\":\"$(json_escape "${v#*:}")\""
+        done
+        [ -n "$match" ] || usage_error "give what to match: --model-id, --api-base and/or --key-alias"
+    fi
     local entry="GW_MAP={\"source\":\"$MAP_SOURCE\",\"provider\":\"$MAP_PROVIDER\",\"account\":\"$MAP_ACCOUNT\",\"match\":{$match}}"
     if grep -qxF -- "$entry" "$STATE_FILE"; then
         log_info "this account map entry is already there; nothing to change"
@@ -742,6 +817,9 @@ main() {
             --model-id) need_value "$@"; MAP_MODEL="$2"; shift 2 ;;
             --api-base) need_value "$@"; MAP_API="$2"; shift 2 ;;
             --key-alias) need_value "$@"; MAP_KEY_ALIAS="$2"; shift 2 ;;
+            --connection) need_value "$@"; GW_CONNECTIONS+="${GW_CONNECTIONS:+,}$2"; shift 2 ;;
+            --agent-key) need_value "$@"; GW_AGENT_KEY="$2"; shift 2 ;;
+            --slice-keys) need_value "$@"; GW_SLICE_KEYS="$2"; shift 2 ;;
             --dry-run) DRY_RUN=true; shift ;;
             --yes) ASSUME_YES=true; shift ;;
             --delete-data) DELETE_DATA=true; shift ;;

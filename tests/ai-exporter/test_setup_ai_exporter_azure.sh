@@ -507,6 +507,67 @@ t_gateway_dry_run_changes_nothing() {
 }
 
 # ---- runner ----
+# ---------- Langfuse sources (spec 147, langfuse-plan 4.8 - 4.9) ----------
+
+add_lf() { run add-gateway-source --name langfuse-prod --type langfuse --storage-account acmellmlogs --container langfuse-export --prefix cloudpi-export/cmproj01 --openai-projects proj_1 "$@"; }
+
+t_add_a_langfuse_source() {
+  install_ok; : > "$FAKE_AZ_LOG"
+  add_lf --connection openai-acme=openai --connection anthropic-acme=anthropic --agent-key bot --slice-keys owner,env
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "source in the template" gw_param_has '{"name":"langfuse-prod","type":"langfuse","storage":"blob","account":"acmellmlogs","bucket":"langfuse-export","prefix":"cloudpi-export/cmproj01","scope":{"openai":{"projects":["proj_1"]}},"langfuse":{"connections":{"openai-acme":"openai","anthropic-acme":"anthropic"},"agent_key":"bot","slice_keys":["owner","env"]}}' &&
+  expect "read access on that container" log_has "role assignment create" &&
+  expect "template parameters are valid JSON" python -c "import json, sys; json.load(open(sys.argv[1]))" "$FAKE_AZ_DIR/params.json"
+}
+
+t_bad_langfuse_sources_are_refused_before_anything_changes() {
+  install_ok; : > "$FAKE_AZ_LOG"
+  local bad
+  for bad in "" "--connection openai-acme" "--connection openai-acme=azure" "--connection a=openai --connection a=openai"; do
+    eval "add_lf $bad"
+    expect "refused: $bad ($OUT)" [ "$CODE" -ne 0 ] && expect "nothing changed: $bad" ! log_has "role assignment create" || return 1
+  done
+  run add-gateway-source --name langfuse-prod --type langfuse --storage-account acmellmlogs --container langfuse-export --openai-projects proj_1 --connection a=openai
+  expect "a prefix is required" [ "$CODE" -ne 0 ] && expect "says project id" grep -q "project id" <<< "$OUT" &&
+  add_gw litellm litellm-logs --openai-projects proj_2 --connection a=openai
+  expect "litellm takes no connections" [ "$CODE" -ne 0 ]
+}
+
+t_langfuse_account_map_matches_on_the_connection() {
+  install_ok && add_lf --connection openai-acme=openai
+  run add-account-map --source langfuse-prod --provider openai --account proj_1 --connection openai-acme
+  expect "added ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "map" map_param_has '{"source":"langfuse-prod","provider":"openai","account":"proj_1","match":{"connection":"openai-acme"}}' &&
+  run add-account-map --source langfuse-prod --provider openai --account proj_1 --key-alias x
+  expect "litellm match refused for langfuse" [ "$CODE" -ne 0 ]
+}
+
+t_a_source_with_an_account_map_keeps_its_type() {
+  install_ok && add_gw litellm litellm-logs --openai-projects proj_a
+  run add-account-map --source litellm --provider openai --account proj_a --model-id openai-proj-a
+  expect "map added ($OUT)" [ "$CODE" -eq 0 ] &&
+  run set-gateway-source --name litellm --type langfuse --storage-account acmellmlogs --container litellm-logs --prefix gateway-logs --connection openai-acme=openai --openai-projects proj_a
+  expect "type change refused" [ "$CODE" -ne 0 ] && expect "says remove and add" grep -q "remove it" <<< "$OUT"
+}
+
+t_a_langfuse_account_map_names_one_of_its_connections() {
+  install_ok && add_lf --connection openai-acme=openai
+  run add-account-map --source langfuse-prod --provider openai --account proj_1 --connection openai-other
+  expect "unknown connection refused" [ "$CODE" -ne 0 ] && expect "says so" grep -q "not one of" <<< "$OUT" &&
+  run add-account-map --source langfuse-prod --provider anthropic --account wrkspc_1 --connection openai-acme
+  expect "wrong provider refused" [ "$CODE" -ne 0 ]
+}
+
+t_a_langfuse_connection_moved_to_the_other_provider_loses_its_old_account_map_entry() {  # review 2026-12-04
+  install_ok && add_lf --connection openai-acme=openai
+  run add-account-map --source langfuse-prod --provider openai --account proj_1 --connection openai-acme
+  expect "map added ($OUT)" [ "$CODE" -eq 0 ] &&
+  run set-gateway-source --name langfuse-prod --type langfuse --storage-account acmellmlogs --container langfuse-export --prefix cloudpi-export/cmproj01 --openai-projects proj_1 --connection openai-acme=anthropic --anthropic-all
+  expect "set ($OUT)" [ "$CODE" -eq 0 ] && expect "warns" grep -q "no longer lists that connection" <<< "$OUT" &&
+  expect "entry gone" ! grep -q '"connection":"openai-acme"' "$(GW_STATE_FILE)" &&
+  expect "no message written into the state" ! grep -q "WARN\|no longer lists" "$(GW_STATE_FILE)"
+}
+
 # ---------- review 2026-12-04 ----------
 
 t_gateway_projects_and_keys_of_one_provider_are_refused() {

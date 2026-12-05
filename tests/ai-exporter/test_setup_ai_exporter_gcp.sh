@@ -35,7 +35,7 @@ make_release() {  # make_release <tag> <version> [gcp: yes|no|no-dockerfile]
 
 setup_env() {
   T="$(mktemp -d)"
-  export FAKE_GCLOUD_LOG="$T/gcloud.log" FAKE_GCLOUD_DIR="$T/gcloud" FAKE_RELEASE_DIR="$T/releases"
+  export FAKE_GCLOUD_LOG="$T/gcloud.log" FAKE_GCLOUD_DIR="$T/gcloud" FAKE_RELEASE_DIR="$T/releases" AI_EXPORTER_BUILD_RETRY_WAIT=0
   export FAKE_AWS_LOG="$T/curl.log"   # the shared fake curl logs its calls there
   export AI_EXPORTER_RELEASE_BASE="https://example.invalid/releases/download" AI_EXPORTER_DIR="$T/work"
   export AI_EXPORTER_MONITORING_API="https://monitoring.example.invalid/v3"
@@ -533,6 +533,93 @@ t_gateway_dry_run_changes_nothing() {
 }
 
 # ---- runner ----
+# ---------- Langfuse sources (spec 147, langfuse-plan 4.8 - 4.9) ----------
+
+add_lf() { run add-gateway-source --name langfuse-prod --type langfuse --bucket "$LOGS" --prefix cloudpi-export/cmproj01 --openai-projects proj_1 "$@"; }
+
+t_add_a_langfuse_source() {
+  install_ok; logs_bucket "$LOGS"; : > "$FAKE_GCLOUD_LOG"
+  add_lf --connection openai-acme=openai --connection anthropic-acme=anthropic --agent-key bot --slice-keys owner,env
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "source in the config" env_has '{"name":"langfuse-prod","type":"langfuse","storage":"gcs","bucket":"acme-llm-logs","prefix":"cloudpi-export/cmproj01","scope":{"openai":{"projects":["proj_1"]}},"langfuse":{"connections":{"openai-acme":"openai","anthropic-acme":"anthropic"},"agent_key":"bot","slice_keys":["owner","env"]}}' &&
+  expect "read access on that bucket" [ "$(grants_on "$LOGS")" -eq 1 ] &&
+  expect "valid JSON" python -c "import json, sys; line = [l for l in open(sys.argv[1]) if l.startswith('AI_EXPORTER_CONFIG')][0]; json.loads(line.split(': ', 1)[1].strip()[1:-1])" "$D/deployed-env.yaml"
+}
+
+t_bad_langfuse_sources_are_refused_before_anything_changes() {
+  install_ok; logs_bucket "$LOGS"; rm -f "$D/updated"
+  local bad
+  for bad in "" "--connection openai-acme" "--connection openai-acme=azure" "--connection a=openai --connection a=openai"; do
+    eval "add_lf $bad"
+    expect "refused: $bad ($OUT)" [ "$CODE" -ne 0 ] && expect "nothing changed: $bad" [ ! -f "$D/updated" ] || return 1
+  done
+  run add-gateway-source --name langfuse-prod --type langfuse --bucket "$LOGS" --openai-projects proj_1 --connection a=openai
+  expect "a prefix is required" [ "$CODE" -ne 0 ] && expect "says project id" grep -q "project id" <<< "$OUT" &&
+  add_gw litellm "$LOGS" --openai-projects proj_2 --connection a=openai
+  expect "litellm takes no connections" [ "$CODE" -ne 0 ]
+}
+
+t_langfuse_account_map_matches_on_the_connection() {
+  install_ok; logs_bucket "$LOGS"; add_lf --connection openai-acme=openai
+  run add-account-map --source langfuse-prod --provider openai --account proj_1 --connection openai-acme
+  expect "added ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "map" env_has '"gateway_account_map": [{"source":"langfuse-prod","provider":"openai","account":"proj_1","match":{"connection":"openai-acme"}}]' &&
+  run add-account-map --source langfuse-prod --provider openai --account proj_1 --api-base https://x
+  expect "litellm match refused for langfuse" [ "$CODE" -ne 0 ]
+}
+
+t_a_source_with_an_account_map_keeps_its_type() {
+  install_ok; logs_bucket "$LOGS"; add_gw litellm "$LOGS" --openai-projects proj_a
+  run add-account-map --source litellm --provider openai --account proj_a --model-id openai-proj-a
+  expect "map added ($OUT)" [ "$CODE" -eq 0 ] &&
+  run set-gateway-source --name litellm --type langfuse --bucket "$LOGS" --prefix gateway-logs --connection openai-acme=openai --openai-projects proj_a
+  expect "type change refused" [ "$CODE" -ne 0 ] && expect "says remove and add" grep -q "remove it" <<< "$OUT"
+}
+
+t_a_langfuse_account_map_names_one_of_its_connections() {
+  install_ok; logs_bucket "$LOGS"; add_lf --connection openai-acme=openai
+  run add-account-map --source langfuse-prod --provider openai --account proj_1 --connection openai-other
+  expect "unknown connection refused" [ "$CODE" -ne 0 ] && expect "says so" grep -q "not one of" <<< "$OUT" &&
+  run add-account-map --source langfuse-prod --provider anthropic --account wrkspc_1 --connection openai-acme
+  expect "wrong provider refused" [ "$CODE" -ne 0 ]
+}
+
+t_a_new_build_accounts_role_delay_is_waited_out() {  # live test 2026-12-04
+  echo 2 > "$D/build-denied"
+  install_ok
+  expect "installed after the role applied ($OUT)" [ "$CODE" -eq 0 ] && expect "built" [ -f "$D/built-image" ] &&
+  expect "says it waits" grep -q "not active yet" <<< "$OUT"
+}
+
+t_a_build_refused_for_good_stops_with_the_reason() {
+  echo 50 > "$D/build-denied"
+  install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "shows Cloud Build's error" grep -q "storage.objects.get" <<< "$OUT" &&
+  expect "says the build failed" grep -q "the image build failed" <<< "$OUT" && expect "no job" [ ! -f "$D/job" ]
+}
+
+t_a_langfuse_connection_moved_to_the_other_provider_loses_its_old_account_map_entry() {  # review 2026-12-04
+  install_ok; logs_bucket "$LOGS"; add_lf --connection openai-acme=openai
+  run add-account-map --source langfuse-prod --provider openai --account proj_1 --connection openai-acme
+  expect "map added ($OUT)" [ "$CODE" -eq 0 ] &&
+  run set-gateway-source --name langfuse-prod --type langfuse --bucket "$LOGS" --prefix cloudpi-export/cmproj01 --openai-projects proj_1 --connection openai-acme=anthropic --anthropic-all
+  expect "set ($OUT)" [ "$CODE" -eq 0 ] && expect "warns" grep -q "no longer lists that connection" <<< "$OUT" &&
+  expect "entry gone" ! grep -q '"connection":"openai-acme"' "$T/.cloudpi-ai-exporter-gcp.cloudpi-ai-exporter.gateway.state" &&
+  expect "no message written into the state" ! grep -q "WARN\|no longer lists" "$T/.cloudpi-ai-exporter-gcp.cloudpi-ai-exporter.gateway.state"
+}
+
+t_a_dry_run_install_shows_the_build_command() {
+  install_ok --dry-run
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "shows it" grep -q "(dry run) gcloud builds submit" <<< "$OUT"
+}
+
+t_another_build_permission_error_is_not_retried() {
+  touch "$D/build-perm-denied"
+  install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "at once" ! grep -q "not active yet" <<< "$OUT" &&
+  expect "shows Google's error" grep -q "PERMISSION_DENIED" <<< "$OUT"
+}
+
 # ---------- review 2026-12-04: gateway commands ----------
 
 t_gateway_projects_and_keys_of_one_provider_are_refused() {
