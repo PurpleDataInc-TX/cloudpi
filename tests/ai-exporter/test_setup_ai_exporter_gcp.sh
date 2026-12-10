@@ -8,7 +8,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$HERE/../../setup-ai-exporter-gcp.sh"
 ANT_KEY="sk-ant-admin01-test-only-not-a-real-key"
 OAI_KEY="sk-admin-test-only-not-a-real-key"
-BUCKET="cloudpi-ai-exporter-focus-acme-billing"
+BUCKET="acme-billing-files"                         # the customer's own, existing bucket
+OLD_BUCKET="cloudpi-ai-exporter-focus-acme-billing"  # one an older release created
 BUILD_SA="cloudpi-ai-exporter-build@acme-billing.iam.gserviceaccount.com"
 JOB_SA="cloudpi-ai-exporter-job@acme-billing.iam.gserviceaccount.com"
 SCHED_SA="cloudpi-ai-exporter-sched@acme-billing.iam.gserviceaccount.com"
@@ -48,10 +49,11 @@ setup_env() {
   STATE="$T/.cloudpi-ai-exporter-gcp.cloudpi-ai-exporter.state"
   PARAMS="$T/.cloudpi-ai-exporter-gcp.cloudpi-ai-exporter.params.state"
   D="$FAKE_GCLOUD_DIR"
+  touch "$D/bucket-$BUCKET"
 }
 
 run() { OUT="$("$SCRIPT" "$@" < /dev/null 2>&1)"; CODE=$?; }
-install_ok() { run install --release ai-exporter-1.0.0 --org-id 44 --region us-central1 "$@"; }
+install_ok() { run install --release ai-exporter-1.0.0 --bucket "$BUCKET" --region us-central1 "$@"; }
 log_has() { grep -qF -- "$1" "$FAKE_GCLOUD_LOG"; }
 env_has() { [ -f "$D/deployed-env.yaml" ] && grep -qF -- "$1" "$D/deployed-env.yaml"; }
 expect() {  # expect <what> [!] <command...>: a leading ! means the command must fail
@@ -71,20 +73,21 @@ t_help() { run --help; expect "exit 0" [ "$CODE" -eq 0 ] && expect "usage" grep 
 
 t_unknown_command() { run explode; expect "exit 2" [ "$CODE" -eq 2 ]; }
 
-t_install_needs_release_org_and_region() {
-  run install --org-id 44 --region us-central1; expect "names --release" grep -q -- "--release" <<< "$OUT" &&
-  run install --release ai-exporter-1.0.0 --region us-central1; expect "names --org-id" grep -q -- "--org-id" <<< "$OUT" &&
-  run install --release ai-exporter-1.0.0 --org-id 44; expect "names --region" grep -q -- "--region" <<< "$OUT" &&
-  expect "gcloud never called" [ ! -s "$FAKE_GCLOUD_LOG" ]
+t_install_needs_release_region_and_bucket() {
+  run install --bucket "$BUCKET" --region us-central1; expect "names --release" grep -q -- "--release" <<< "$OUT" &&
+  run install --release ai-exporter-1.0.0 --bucket "$BUCKET"; expect "names --region" grep -q -- "--region" <<< "$OUT" &&
+  expect "gcloud never called" [ ! -s "$FAKE_GCLOUD_LOG" ] &&
+  run install --release ai-exporter-1.0.0 --region us-central1; expect "names --bucket" grep -q -- "--bucket" <<< "$OUT" &&
+  expect "nothing changed" ! log_has "services enable"
 }
 
 t_bad_values_refused_before_any_gcloud_call() {
   install_ok --schedule "cron(0 6 * * ? *)"; expect "aws-style schedule refused" [ "$CODE" -eq 2 ] &&
   install_ok --schedule "0 0 6 * * *"; expect "azure-style schedule refused" [ "$CODE" -eq 2 ] &&
   install_ok --cloudpi-service-account "not-an-email"; expect "bad service account refused" [ "$CODE" -eq 2 ] &&
-  run install --release ai-exporter-1.0.0 --org-id 44 --region us-central1 --stack "Has_Capitals"
+  run install --release ai-exporter-1.0.0 --bucket "$BUCKET" --region us-central1 --stack "Has_Capitals"
   expect "bad stack refused" [ "$CODE" -eq 2 ] &&
-  run install --release ai-exporter-1.0.0 --org-id 44 --region us-central1 --stack "a-stack-name-far-too-long-for-gcp"
+  run install --release ai-exporter-1.0.0 --bucket "$BUCKET" --region us-central1 --stack "a-stack-name-far-too-long-for-gcp"
   expect "long stack refused (service account ids are at most 30)" [ "$CODE" -eq 2 ] &&
   expect "gcloud never called" [ ! -s "$FAKE_GCLOUD_LOG" ]
 }
@@ -122,13 +125,13 @@ t_damaged_package_refused() {
 
 t_release_without_gcp_edition_refused() {
   make_release ai-exporter-0.2.0 0.2.0 no
-  run install --release ai-exporter-0.2.0 --org-id 44 --region us-central1
+  run install --release ai-exporter-0.2.0 --bucket "$BUCKET" --region us-central1
   expect "refused" [ "$CODE" -ne 0 ] && expect "says no GCP edition" grep -q "has no GCP edition" <<< "$OUT"
 }
 
 t_a_package_without_a_dockerfile_is_refused() {
   make_release ai-exporter-0.9.0 0.9.0 no-dockerfile
-  run install --release ai-exporter-0.9.0 --org-id 44 --region us-central1
+  run install --release ai-exporter-0.9.0 --bucket "$BUCKET" --region us-central1
   expect "refused" [ "$CODE" -ne 0 ] && expect "says no Dockerfile" grep -q "has no Dockerfile" <<< "$OUT" &&
   expect "nothing deployed" ! log_has "run jobs deploy"
 }
@@ -146,9 +149,8 @@ t_install_creates_everything_stores_keys_and_deploys_the_job() {
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
   expect "APIs enabled" log_has "services enable run.googleapis.com cloudbuild.googleapis.com" &&
   expect "job service account" [ -f "$D/sa-$JOB_SA" ] && expect "scheduler service account" [ -f "$D/sa-$SCHED_SA" ] &&
-  expect "private bucket" log_has "storage buckets create gs://$BUCKET --location us-central1 --labels managed-by=cloudpi-ai-exporter --uniform-bucket-level-access --public-access-prevention" &&
-  expect "run logs expire" grep -q '"age": 90, "matchesPrefix": \["ai-billing/_runs/"\]' "$D/lifecycle.json" &&
-  expect "job writes the bucket" grep -qF "serviceAccount:$JOB_SA roles/storage.objectAdmin" "$D/bucket-iam" &&
+  expect "no bucket created or changed" ! grep -qE "storage buckets (create|update)" "$FAKE_GCLOUD_LOG" &&
+  expect "job writes the bucket" grep -qF "serviceAccount:$JOB_SA roles/storage.objectUser" "$D/bucket-iam" &&
   expect "cloudpi only reads it" grep -qF "serviceAccount:cloudpi-reader@cloudpi-prod.iam.gserviceaccount.com roles/storage.objectViewer" "$D/bucket-iam" &&
   expect "secrets readable by the job only" grep -qF "cloudpi-ai-exporter-anthropic-admin-key serviceAccount:$JOB_SA roles/secretmanager.secretAccessor" "$D/secret-iam" &&
   grep -qF "cloudpi-ai-exporter-openai-admin-key serviceAccount:$JOB_SA roles/secretmanager.secretAccessor" "$D/secret-iam" &&
@@ -163,7 +165,7 @@ t_install_creates_everything_stores_keys_and_deploys_the_job() {
   grep -q "^us-central1-docker.pkg.dev/acme-billing/cloud-run-source-deploy/cloudpi-ai-exporter:" "$D/built-image" &&
   expect "job settings" log_has "run jobs deploy cloudpi-ai-exporter --image" && log_has "--service-account $JOB_SA" &&
   log_has "--max-retries 0 --task-timeout 4h" &&
-  expect "config for the job" env_has '"org_id": "44"' && env_has '"backfill_months": 3' &&
+  expect "config for the job" env_has '"org_id": "acme-billing"' && env_has '"backfill_months": 3' &&
   env_has '"secret_name": "cloudpi-ai-exporter-anthropic-admin-key"' && env_has "OUTPUT_BUCKET: '$BUCKET'" && env_has "GCP_PROJECT: 'acme-billing'" &&
   expect "keys stored before the job is deployed" [ "$(grep -n 'secrets versions add' "$FAKE_GCLOUD_LOG" | tail -1 | cut -d: -f1)" -lt "$(grep -n 'run jobs deploy' "$FAKE_GCLOUD_LOG" | cut -d: -f1)" ] &&
   expect "scheduler may start the job" grep -qF "serviceAccount:$SCHED_SA roles/run.invoker" "$D/job-iam" &&
@@ -207,11 +209,57 @@ t_one_provider_only() {
   expect "no anthropic secret" [ ! -f "$D/secret-cloudpi-ai-exporter-anthropic-admin-key" ] && [ -f "$D/value-cloudpi-ai-exporter-openai-admin-key" ]
 }
 
-t_a_bucket_kept_from_an_earlier_install_is_reported_before_deploying() {
-  touch "$D/bucket-$BUCKET"
+t_the_bucket_must_exist_already() {
+  run install --release ai-exporter-1.0.0 --region us-central1 --bucket no-such-bucket
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says why" grep -q "it must exist already" <<< "$OUT" &&
+  expect "nothing created" ! grep -qE "buckets create|services enable|run jobs deploy" "$FAKE_GCLOUD_LOG" &&
+  run install --release ai-exporter-1.0.0 --region us-central1 --bucket "gs://$BUCKET"
+  expect "a name, not a URL" [ "$CODE" -eq 2 ] && expect "says so" grep -q "without gs://" <<< "$OUT"
+}
+
+t_the_job_may_use_only_its_own_folder_of_your_bucket() {
+  install_ok --cloudpi-service-account cloudpi-reader@cloudpi-prod.iam.gserviceaccount.com
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "limited to the folder" python -c "
+import json, sys
+c = json.load(open(sys.argv[1]))['expression']
+assert c == 'resource.name == \"projects/_/buckets/$BUCKET\" || resource.name.startsWith(\"projects/_/buckets/$BUCKET/objects/ai-billing/\")', c" "$D/condition.json" &&
+  expect "every grant on it is limited" [ "$(grep -c "buckets add-iam-policy-binding gs://$BUCKET.*--condition-from-file" "$FAKE_GCLOUD_LOG")" -eq 2 ] &&
+  expect "says what to enter in CloudPi" grep -q "bucket $BUCKET, folder ai-billing/org=acme-billing" <<< "$OUT"
+}
+
+t_a_bucket_without_uniform_access_is_refused() {
+  touch "$D/not-uniform"; install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says why" grep -q "uniform bucket-level access" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "run jobs deploy" && expect "not changed" ! log_has "buckets update"
+}
+
+t_a_folder_with_files_in_it_is_a_warning() {
+  install_ok; expect "warns" grep -q "already has files" <<< "$OUT" &&
+  install_ok; expect "not when the stack is installed" ! grep -q "already has files" <<< "$OUT"
+}
+
+older_install() {  # what an install by an older release leaves: its own labelled bucket, an org id, no BUCKET_KIND
   install_ok
-  expect "refused" [ "$CODE" -ne 0 ] && expect "says why" grep -q "already exists (kept from an earlier install?)" <<< "$OUT" &&
-  expect "nothing deployed" ! log_has "run jobs deploy" && expect "no key stored" ! log_has "secrets versions add"
+  sed -i -e "s/^OUTPUT_BUCKET=.*/OUTPUT_BUCKET=$OLD_BUCKET/" -e 's/^ORG_ID=.*/ORG_ID=44/' -e '/^BUCKET_KIND=/d' "$STATE"
+  echo "cloudpi-ai-exporter" > "$D/bucket-$OLD_BUCKET"; : > "$FAKE_GCLOUD_LOG"
+}
+
+t_installing_again_over_an_older_stack_keeps_its_bucket_and_folders() {
+  older_install
+  run install --release ai-exporter-1.0.0 --region us-central1
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "its bucket and org" env_has "OUTPUT_BUCKET: '$OLD_BUCKET'" && env_has '"org_id": "44"' &&
+  expect "its run logs still expire" log_has "storage buckets update gs://$OLD_BUCKET --lifecycle-file" &&
+  install_ok
+  expect "cannot be moved to another bucket" [ "$CODE" -ne 0 ] && expect "says so" grep -q "already writes to the bucket" <<< "$OUT"
+}
+
+t_your_own_bucket_is_never_deleted() {
+  install_ok; echo "cloudpi-ai-exporter" > "$D/bucket-$BUCKET"   # even with a label that looks like ours
+  run upgrade ai-exporter-1.0.0; : > "$FAKE_GCLOUD_LOG"
+  run uninstall --yes --delete-data
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says it is yours" grep -q "is your own" <<< "$OUT" &&
+  expect "nothing deleted" ! grep -qE "storage rm|jobs delete|secrets delete" "$FAKE_GCLOUD_LOG"
 }
 
 t_reinstalling_the_same_stack_updates_in_place() {
@@ -248,7 +296,7 @@ t_keys_never_appear_in_output_logs_or_state() {
 }
 
 t_dry_run_changes_nothing() {
-  run install --release ai-exporter-1.0.0 --org-id 44 --region us-central1 --dry-run
+  run install --release ai-exporter-1.0.0 --bucket "$BUCKET" --region us-central1 --dry-run
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "says dry run" grep -q "dry run finished" <<< "$OUT" &&
   expect "shows the settings" grep -q "(dry run)   env OUTPUT_BUCKET: '$BUCKET'" <<< "$OUT" &&
   expect "nothing created" ! log_has "storage buckets create" && ! log_has "iam service-accounts create" &&
@@ -297,9 +345,9 @@ t_a_failed_deploy_names_the_build_account_and_its_role() {
 
 t_a_failed_install_can_be_run_again() {   # live test 2026-12-02: the bucket was made, the build failed
   touch "$D/deploy-fails"; install_ok
-  expect "first install failed" [ "$CODE" -ne 0 ] && expect "its bucket exists" [ -f "$D/bucket-$BUCKET" ] &&
+  expect "first install failed" [ "$CODE" -ne 0 ] && expect "no state" [ ! -f "$STATE" ] &&
   rm -f "$D/deploy-fails" && install_ok
-  expect "the same install again works ($OUT)" [ "$CODE" -eq 0 ] && expect "bucket not created twice" [ "$(grep -c "storage buckets create gs://$BUCKET" "$FAKE_GCLOUD_LOG")" -eq 1 ]
+  expect "the same install again works ($OUT)" [ "$CODE" -eq 0 ]
 }
 
 t_a_project_without_default_service_accounts_still_builds() {   # live test 2026-12-02
@@ -385,17 +433,17 @@ t_uninstall_keeps_the_focus_files_readable() {
 }
 
 t_uninstall_with_delete_data_deletes_the_bucket() {
-  install_ok
+  older_install
   run uninstall --yes --delete-data
-  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "bucket deleted" log_has "storage rm --recursive gs://$BUCKET" &&
-  expect "bucket gone" [ ! -f "$D/bucket-$BUCKET" ]
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "bucket deleted" log_has "storage rm --recursive gs://$OLD_BUCKET" &&
+  expect "bucket gone" [ ! -f "$D/bucket-$OLD_BUCKET" ]
 }
 
 t_uninstall_dry_run_deletes_nothing() {
-  install_ok
+  older_install
   run uninstall --yes --delete-data --dry-run
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "job still there" [ -f "$D/job" ] &&
-  expect "bucket still there" [ -f "$D/bucket-$BUCKET" ] && expect "state kept" [ -f "$STATE" ]
+  expect "bucket still there" [ -f "$D/bucket-$OLD_BUCKET" ] && expect "state kept" [ -f "$STATE" ]
 }
 
 # ---- gateway sources (spec 147 Task 26a) ----
@@ -439,8 +487,6 @@ t_gateway_values_refused_before_any_gcloud_call() {
   expect "gs:// refused" [ "$CODE" -eq 2 ] &&
   add_gw litellm "$LOGS/folder" --openai-all
   expect "a folder in the bucket name refused" [ "$CODE" -eq 2 ] && expect "points at --prefix" grep -q -- "--prefix" <<< "$OUT" &&
-  add_gw litellm "$LOGS"
-  expect "scope required" [ "$CODE" -eq 2 ] &&
   add_gw litellm "$LOGS" --anthropic-all --anthropic-keys k1
   expect "one scope per provider" [ "$CODE" -eq 2 ] &&
   expect "gcloud never called" [ ! -s "$FAKE_GCLOUD_LOG" ]
@@ -648,7 +694,7 @@ t_a_failed_settings_update_takes_back_the_read_access_just_given() {
 # ---------- review 2026-12-04: each stack's own secrets ----------
 
 t_two_stacks_in_one_project_keep_their_own_keys() {
-  install_ok && run install --release ai-exporter-1.0.0 --org-id 45 --region us-central1 --stack second
+  install_ok && run install --release ai-exporter-1.0.0 --bucket "$BUCKET" --region us-central1 --stack second
   expect "second install ($OUT)" [ "$CODE" -eq 0 ] &&
   expect "its own secrets" [ -f "$D/secret-second-anthropic-admin-key" ] && [ -f "$D/secret-second-openai-admin-key" ] &&
   expect "the first stack's keys untouched" [ "$(cat "$D/value-cloudpi-ai-exporter-anthropic-admin-key")" = "$ANT_KEY" ] &&
@@ -673,7 +719,68 @@ t_an_install_from_before_keeps_its_shared_secret_names() {
   expect "not in a new one" [ "$(cat "$D/value-cloudpi-ai-exporter-openai-admin-key")" != "sk-admin-rotated-test-only" ]
 }
 
-TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
+# ---------- a gateway from its log location only ----------
+
+t_add_a_gateway_with_only_its_logs() {
+  install_ok; logs_bucket "$LOGS"
+  run add-gateway-source --logs "gs://$LOGS/gateway-logs/"
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "source" env_has '[{"name":"litellm","type":"litellm","storage":"gcs","bucket":"acme-llm-logs","prefix":"gateway-logs","scope":{"anthropic":"all","openai":"all"}}]' &&
+  expect "says what it splits" grep -q "every bill line of: OpenAI Anthropic" <<< "$OUT" &&
+  expect "read access" [ "$(grants_on "$LOGS")" -eq 1 ] &&
+  run add-gateway-source --logs "gs://$LOGS/other"
+  expect "a second one needs a name" [ "$CODE" -ne 0 ] && expect "says so" grep -q -- "--name <another name>" <<< "$OUT" &&
+  run add-gateway-source --logs "gs://$LOGS/other" --name second
+  expect "and its own scope" [ "$CODE" -ne 0 ] && expect "says so" grep -q "give each its own scope" <<< "$OUT" &&
+  run remove-gateway-source
+  expect "the only one needs no name ($OUT)" [ "$CODE" -eq 0 ]
+}
+
+t_a_whole_log_bucket_is_fine() {
+  install_ok; logs_bucket "$LOGS"
+  run add-gateway-source --logs "gs://$LOGS"
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "no folder" env_has '"bucket":"acme-llm-logs","prefix":""'
+}
+
+t_bad_log_locations_are_refused() {
+  install_ok; rm -f "$D/updated"
+  local bad
+  for bad in "$LOGS" "s3://$LOGS/x" gs:///x "gs://$LOGS//x"; do
+    run add-gateway-source --logs "$bad"
+    expect "refused: $bad ($OUT)" [ "$CODE" -eq 2 ] && expect "no update" [ ! -f "$D/updated" ] || return 1
+  done
+  run add-gateway-source --logs gs://a-bucket/x --bucket b-bucket; expect "not both" [ "$CODE" -eq 2 ]
+}
+
+t_changing_where_the_logs_are_keeps_the_scope() {
+  install_ok; logs_bucket "$LOGS"; logs_bucket new-logs; add_gw litellm "$LOGS" --openai-projects proj_1
+  run set-gateway-source --logs gs://new-logs/folder
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "new place, same scope" env_has '"bucket":"new-logs","prefix":"folder","scope":{"openai":{"projects":["proj_1"]}}'
+}
+
+t_langfuse_splits_only_the_providers_of_its_connections() {
+  install_ok; logs_bucket "$LOGS"
+  run add-gateway-source --logs "gs://$LOGS/export/proj" --connection oai=openai
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "langfuse, openai only" env_has '"type":"langfuse"' && env_has '"scope":{"openai":"all"}'
+}
+
+t_an_empty_log_folder_is_a_warning() {
+  install_ok; logs_bucket "$LOGS"; touch "$D/no-files"
+  run add-gateway-source --logs "gs://$LOGS/typo"
+  expect "still added ($OUT)" [ "$CODE" -eq 0 ] && expect "warns" grep -q "no log files seen at gs://$LOGS/typo/" <<< "$OUT"
+}
+
+t_reinstalling_needs_no_bucket() {
+  install_ok && run install --release ai-exporter-1.0.0 --region us-central1
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "same bucket" env_has "OUTPUT_BUCKET: '$BUCKET'"
+}
+
+t_reinstalling_keeps_the_folder() {
+  install_ok --output-prefix custom; run install --release ai-exporter-1.0.0 --region us-central1
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "same folder" env_has "OUTPUT_PREFIX: 'custom'"
+}
+
+TESTS="${TESTS:-$(declare -F | awk '{print $3}' | grep '^t_')}"   # TESTS="t_one t_two" runs only those
 for t in $TESTS; do
   if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi
 done

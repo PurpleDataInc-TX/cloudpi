@@ -16,7 +16,7 @@ make_release() {  # make_release <tag> <version> [zip content]
   local dir="$FAKE_RELEASE_DIR/$1" zip="ai-exporter-$2.zip"
   mkdir -p "$dir"
   printf '%s' "${3:-zip bytes of $2}" > "$dir/$zip"
-  printf 'AWSTemplateFormatVersion: "2010-09-09"\n# version %s\n' "$2" > "$dir/ai-exporter-template.yaml"
+  printf 'AWSTemplateFormatVersion: "2010-09-09"\n# version %s\n# ExistingBucketName\n' "$2" > "$dir/ai-exporter-template.yaml"
   cat > "$dir/ai-exporter-manifest.json" <<EOF
 {"tag": "$1", "version": "$2", "zip_file": "$zip", "zip_sha256": "$(sha "$dir/$zip")",
  "template_file": "ai-exporter-template.yaml", "template_sha256": "$(sha "$dir/ai-exporter-template.yaml")"}
@@ -31,11 +31,16 @@ setup_env() {
   export ANTHROPIC_ADMIN_KEY="$ANT_KEY" OPENAI_ADMIN_KEY="$OAI_KEY"
   export TMPDIR="$T/tmp"  # so the temp-key check below looks where the script really writes
   mkdir -p "$FAKE_AWS_DIR" "$TMPDIR" && : > "$FAKE_AWS_LOG"
+  touch "$FAKE_AWS_DIR/bucket-acme-billing"
   make_release ai-exporter-1.0.0 1.0.0
 }
 
 run() { OUT="$("$SCRIPT" "$@" < /dev/null 2>&1)"; CODE=$?; }
-install_ok() { run install --release ai-exporter-1.0.0 --org-id 44 "$@"; }
+install_ok() { run install --release ai-exporter-1.0.0 --bucket acme-billing "$@"; }
+install_older() {  # a stack an older release installed: it created its own buckets
+  touch "$FAKE_AWS_DIR/stack" "$FAKE_AWS_DIR/bucket-cloudpi-ai-focus-123456789012-us-east-1" "$FAKE_AWS_DIR/bucket-cloudpi-ai-exporter-code-123456789012-us-east-1"
+  run install --release ai-exporter-1.0.0 "$@"
+}
 log_has() { grep -qF -- "$1" "$FAKE_AWS_LOG"; }
 params_has() { [ -f "$FAKE_AWS_DIR/deploy-params.json" ] && grep -qF -- "\"$1" "$FAKE_AWS_DIR/deploy-params.json"; }
 expect() {  # expect <what> [!] <command...>: a leading ! means the command must fail
@@ -50,12 +55,12 @@ t_help() { run --help; expect "exit 0" [ "$CODE" -eq 0 ] && expect "usage" grep 
 
 t_unknown_command() { run explode; expect "exit 2" [ "$CODE" -eq 2 ]; }
 
-t_install_needs_release_and_org() {
-  run install --org-id 44; expect "fails without --release" [ "$CODE" -ne 0 ] && expect "names --release" grep -q -- "--release" <<< "$OUT" &&
-  run install --release ai-exporter-1.0.0; expect "fails without --org-id" [ "$CODE" -ne 0 ] && expect "names --org-id" grep -q -- "--org-id" <<< "$OUT"
+t_install_needs_release_and_bucket() {
+  run install --bucket acme-billing; expect "fails without --release" [ "$CODE" -ne 0 ] && expect "names --release" grep -q -- "--release" <<< "$OUT" &&
+  run install --release ai-exporter-1.0.0; expect "fails without --bucket" [ "$CODE" -ne 0 ] && expect "names --bucket" grep -q -- "--bucket" <<< "$OUT"
 }
 
-t_bad_tag_refused() { run install --release "../x" --org-id 44; expect "refused" [ "$CODE" -ne 0 ] && expect "message" grep -q "not a valid tag" <<< "$OUT"; }
+t_bad_tag_refused() { run install --release "../x" --bucket acme-billing; expect "refused" [ "$CODE" -ne 0 ] && expect "message" grep -q "not a valid tag" <<< "$OUT"; }
 
 t_damaged_zip_refused() {
   printf 'tampered' > "$FAKE_RELEASE_DIR/ai-exporter-1.0.0/ai-exporter-1.0.0.zip"
@@ -68,20 +73,21 @@ t_install_deploys_and_stores_keys() {
   install_ok --backfill-months 3
   local zsha; zsha="$(sha "$FAKE_RELEASE_DIR/ai-exporter-1.0.0/ai-exporter-1.0.0.zip")"
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
-  expect "code bucket created" log_has "s3api create-bucket --bucket cloudpi-ai-exporter-code-123456789012-us-east-1" &&
-  expect "zip uploaded under its sha" log_has "s3://cloudpi-ai-exporter-code-123456789012-us-east-1/ai-exporter/bundle-$zsha.zip" &&
+  expect "no bucket created or changed" ! grep -qE "s3api (create|put)-" "$FAKE_AWS_LOG" &&
+  expect "zip uploaded under its sha" log_has "s3://acme-billing/ai-exporter/bundle-$zsha.zip" &&
   expect "stack deployed" log_has "cloudformation deploy --template-file" &&
   expect "stack name" log_has "--stack-name cloudpi-ai-exporter" &&
   expect "IAM capability" log_has "--capabilities CAPABILITY_NAMED_IAM" &&
   expect "parameters from a private file" log_has "--parameter-overrides file://" &&
-  expect "parameters" params_has "OrgId=44" && params_has "CodeKey=ai-exporter/bundle-$zsha.zip" &&
+  expect "parameters" params_has "OrgId=123456789012" && params_has "ExistingBucketName=acme-billing" && params_has "CodeBucket=acme-billing" && params_has "CodeKey=ai-exporter/bundle-$zsha.zip" &&
   params_has "EnableAnthropic=true" && params_has "EnableOpenAI=true" && params_has "BackfillMonths=3" &&
   params_has "ScheduleExpression=cron(0 6 * * ? *)" &&
   expect "anthropic key stored" [ "$(cat "$FAKE_AWS_DIR/secret-anthropic-AbCdEf")" = "$ANT_KEY" ] &&
   expect "openai key stored" [ "$(cat "$FAKE_AWS_DIR/secret-openai-GhIjKl")" = "$OAI_KEY" ] &&
   expect "keys passed as files" log_has "--secret-string file://" &&
   expect "dry run of the plan" log_has '{"mode": "plan", "dry_run": true}' &&
-  expect "tasks shown" grep -q "anthropic" <<< "$OUT"
+  expect "tasks shown" grep -q "anthropic" <<< "$OUT" &&
+  expect "says what to enter in CloudPi" grep -q "bucket acme-billing, folder ai-billing/org=123456789012" <<< "$OUT"
 }
 
 t_keys_never_appear_in_output_logs_or_state() {
@@ -137,8 +143,8 @@ t_dry_run_changes_nothing() {
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "shows the deploy" grep -q "(dry run) aws cloudformation deploy" <<< "$OUT" &&
   expect "no deploy ran" ! log_has "cloudformation deploy" && expect "no upload ran" ! log_has "s3 cp" &&
   expect "no secrets stored" [ -z "$(ls "$FAKE_AWS_DIR" | grep secret-)" ] && expect "no state saved" [ ! -f "$AI_EXPORTER_STATE" ] &&
-  expect "never claims a change" ! grep -qE "\] (code bucket .* created|.* key stored|installed\.)" <<< "$OUT" &&
-  expect "says what it would do" grep -q "would create the code bucket" <<< "$OUT" && grep -q "would store the openai admin key" <<< "$OUT" &&
+  expect "never claims a change" ! grep -qE "\] (.* key stored|installed\.)" <<< "$OUT" &&
+  expect "says what it would do" grep -q "would store the openai admin key" <<< "$OUT" &&
   expect "ends saying nothing changed" grep -q "dry run finished: nothing was changed" <<< "$OUT"
 }
 
@@ -194,7 +200,7 @@ t_uninstall_asks_and_keeps_data_by_default() {
 }
 
 t_uninstall_delete_data_removes_the_bucket() {
-  install_ok
+  install_older
   run uninstall --yes --delete-data
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "files removed" log_has "s3 rm s3://cloudpi-ai-focus-123456789012-us-east-1 --recursive" &&
   expect "bucket removed" log_has "s3api delete-bucket --bucket cloudpi-ai-focus-123456789012-us-east-1"
@@ -220,12 +226,12 @@ t_set_key_with_no_key_never_overwrites_the_secret() {
 }
 
 t_flag_without_a_value_is_refused() {
-  run install --org-id 44 --release; expect "fails with a message" [ "$CODE" -eq 2 ] && expect "names the flag" grep -q -- "--release needs a value" <<< "$OUT" &&
-  run install --release --org-id 44; expect "next flag is not taken as the value" [ "$CODE" -eq 2 ] && expect "names the flag" grep -q -- "--release needs a value" <<< "$OUT"
+  run install --bucket acme-billing --release; expect "fails with a message" [ "$CODE" -eq 2 ] && expect "names the flag" grep -q -- "--release needs a value" <<< "$OUT" &&
+  run install --release --bucket acme-billing; expect "next flag is not taken as the value" [ "$CODE" -eq 2 ] && expect "names the flag" grep -q -- "--release needs a value" <<< "$OUT"
 }
 
 t_delete_data_prompt_names_the_billing_files_and_versioned_buckets_are_refused() {
-  install_ok
+  install_older
   run uninstall --delete-data
   expect "refuses without a terminal" [ "$CODE" -ne 0 ] && expect "warns about the billing files" grep -q "FOCUS billing files" <<< "$OUT" &&
   touch "$FAKE_AWS_DIR/versioned"; : > "$FAKE_AWS_LOG"
@@ -290,7 +296,7 @@ x')"
 }
 
 t_delete_data_stops_when_versioning_cannot_be_checked() {
-  install_ok; touch "$FAKE_AWS_DIR/versioning-denied"; : > "$FAKE_AWS_LOG"
+  install_older; touch "$FAKE_AWS_DIR/versioning-denied"; : > "$FAKE_AWS_LOG"
   run uninstall --yes --delete-data
   expect "refused" [ "$CODE" -ne 0 ] && expect "says why" grep -q "could not check whether the bucket" <<< "$OUT" &&
   expect "stack not deleted" ! log_has "delete-stack" && expect "files not deleted" ! log_has "s3 rm"
@@ -335,7 +341,7 @@ t_add_gateway_source_options() {
 t_bad_gateway_sources_are_refused_before_anything_changes() {
   install_ok
   local bad
-  for bad in "--prefix gateway-logs" "--openai-projects p --prefix ''" "--openai-projects p --name Bad_Name" \
+  for bad in "--openai-projects p --prefix ''" "--openai-projects p --name Bad_Name" \
              "--openai-projects p --type kong" "--openai-projects p --bucket NOT_A_BUCKET" \
              "--openai-projects p --openai-keys k" "--openai-projects p --kms-key-arn my-key" \
              "--openai-projects 'a b'"; do
@@ -480,20 +486,110 @@ t_a_langfuse_account_map_names_one_of_its_connections() {
   expect "wrong provider refused" [ "$CODE" -ne 0 ]
 }
 
-t_a_bucket_kept_from_an_earlier_install_is_reported_before_deploying() {
-  touch "$FAKE_AWS_DIR/bucket-cloudpi-ai-focus-123456789012-us-east-1"      # the stack was deleted, its bucket kept
-  rm -f "$FAKE_AWS_DIR/stack"
+t_the_bucket_must_exist_already() {
+  run install --release ai-exporter-1.0.0 --bucket no-such-bucket
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says why" grep -q "it must exist already" <<< "$OUT" &&
+  expect "no bucket created" ! log_has "create-bucket" && expect "nothing deployed" ! log_has "cloudformation deploy" &&
+  run install --release ai-exporter-1.0.0 --bucket s3://acme-billing
+  expect "a name, not a URL" [ "$CODE" -ne 0 ] && expect "says so" grep -q "without s3://" <<< "$OUT"
+}
+
+t_a_bucket_in_another_region_is_refused() {
+  echo eu-west-1 > "$FAKE_AWS_DIR/bucket-location"
   install_ok
-  expect "refused" [ "$CODE" -ne 0 ] && expect "says why" grep -q "already exists (kept from an earlier install?)" <<< "$OUT" &&
-  expect "names the way out" grep -q -- "--output-bucket <another name>" <<< "$OUT" &&
+  expect "refused" [ "$CODE" -ne 0 ] && expect "names both regions" grep -q "is in eu-west-1, but the exporter is being installed in us-east-1" <<< "$OUT" &&
   expect "nothing deployed" ! log_has "cloudformation deploy"
 }
 
-t_reinstalling_the_same_stack_keeps_using_its_own_bucket() {
+t_the_buckets_kms_key_is_found() {
+  local key="arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+  printf 'aws:kms\t%s\n' "$key" > "$FAKE_AWS_DIR/bucket-encryption"
+  install_ok; expect "by ARN ($OUT)" [ "$CODE" -eq 0 ] && expect "passed on" params_has "OutputKmsKeyArn=$key" &&
+  printf 'aws:kms\t%s\n' "${key##*/}" > "$FAKE_AWS_DIR/bucket-encryption"
+  install_ok; expect "by id ($OUT)" [ "$CODE" -eq 0 ] && expect "passed on" params_has "OutputKmsKeyArn=$key" &&
+  printf 'aws:kms\tNone\n' > "$FAKE_AWS_DIR/bucket-encryption"
+  install_ok; expect "AWS-managed key ($OUT)" [ "$CODE" -eq 0 ] && expect "needs nothing" ! params_has "OutputKmsKeyArn" &&
+  printf 'aws:kms\talias/billing\n' > "$FAKE_AWS_DIR/bucket-encryption"
+  install_ok; expect "alias warns ($OUT)" grep -q -- "--bucket-kms-key-arn" <<< "$OUT"
+}
+
+t_a_folder_with_files_in_it_is_a_warning() {
+  install_ok; expect "warns" grep -q "already has files" <<< "$OUT" &&
+  install_ok; expect "not when the stack is installed" ! grep -q "already has files" <<< "$OUT" &&
+  rm -f "$FAKE_AWS_DIR/stack"; touch "$FAKE_AWS_DIR/no-files"
+  install_ok; expect "not when the folder is empty" ! grep -q "already has files" <<< "$OUT"
+}
+
+t_your_own_bucket_is_never_deleted() {
   install_ok; : > "$FAKE_AWS_LOG"
-  touch "$FAKE_AWS_DIR/bucket-cloudpi-ai-focus-123456789012-us-east-1"      # the stack's own bucket
-  install_ok
+  run uninstall --yes --delete-data
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says it is yours" grep -q "is your own" <<< "$OUT" &&
+  expect "nothing deleted" ! grep -qE "s3 rm|delete-bucket|delete-stack" "$FAKE_AWS_LOG"
+}
+
+t_installing_again_over_an_older_stack_keeps_its_bucket_and_folders() {
+  install_older
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "its org folder" params_has "OrgId=44" &&
+  expect "its code bucket" params_has "CodeBucket=cloudpi-ai-exporter-code-123456789012-us-east-1" &&
+  expect "still its own bucket" ! params_has "ExistingBucketName" &&
+  run install --release ai-exporter-1.0.0 --bucket acme-billing
+  expect "cannot be moved to another bucket" [ "$CODE" -ne 0 ] && expect "says so" grep -q "already writes to the bucket" <<< "$OUT"
+}
+
+t_reinstalling_the_same_stack_needs_no_bucket() {
+  install_ok; : > "$FAKE_AWS_LOG"
+  run install --release ai-exporter-1.0.0
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "deployed" log_has "cloudformation deploy"
+}
+
+t_a_release_that_would_create_a_bucket_is_refused() {
+  local dir="$FAKE_RELEASE_DIR/ai-exporter-1.0.0"
+  printf 'AWSTemplateFormatVersion: "2010-09-09"\n' > "$dir/ai-exporter-template.yaml"
+  sed -i "s/\"template_sha256\": \"[^\"]*\"/\"template_sha256\": \"$(sha "$dir/ai-exporter-template.yaml")\"/" "$dir/ai-exporter-manifest.json"
+  install_ok
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says too old" grep -q "too old for this script" <<< "$OUT" && expect "nothing deployed" ! log_has "cloudformation deploy"
+}
+
+# ---------- a gateway from its log location only ----------
+
+t_add_a_gateway_with_only_its_logs() {
+  install_ok && run add-gateway-source --logs s3://acme-logs/gateway-logs/
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "source" up_has '[{\"name\":\"litellm\",\"type\":\"litellm\",\"storage\":\"s3\",\"bucket\":\"acme-logs\",\"prefix\":\"gateway-logs\",\"scope\":{\"anthropic\":\"all\",\"openai\":\"all\"}}]' &&
+  expect "says what it splits" grep -q "every bill line of: OpenAI Anthropic" <<< "$OUT" &&
+  run add-gateway-source --logs s3://acme-logs/other
+  expect "a second one needs a name" [ "$CODE" -ne 0 ] && expect "says so" grep -q -- "--name <another name>" <<< "$OUT" &&
+  run add-gateway-source --logs s3://acme-logs/other --name second
+  expect "and its own scope" [ "$CODE" -ne 0 ] && expect "says so" grep -q "give each its own scope" <<< "$OUT" &&
+  run remove-gateway-source
+  expect "the only one needs no name ($OUT)" [ "$CODE" -eq 0 ]
+}
+
+t_bad_log_locations_are_refused() {
+  install_ok
+  local bad
+  for bad in acme-logs s3://acme-logs s3://acme-logs/ s3:///x; do
+    run add-gateway-source --logs "$bad"
+    expect "refused: $bad ($OUT)" [ "$CODE" -eq 2 ] && expect "no stack update" ! log_has "update-stack" || return 1
+  done
+  run add-gateway-source --logs s3://a-bucket/x --bucket b-bucket; expect "not both" [ "$CODE" -eq 2 ]
+}
+
+t_changing_where_the_logs_are_keeps_the_scope() {
+  install_ok && add_gw --openai-projects proj_9xY
+  run set-gateway-source --logs s3://new-logs/folder
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "new place" up_has '\"bucket\":\"new-logs\"' &&
+  expect "same scope, not everything" up_has '\"scope\":{\"openai\":{\"projects\":[\"proj_9xY\"]}}'
+}
+
+t_langfuse_splits_only_the_providers_of_its_connections() {
+  install_ok && run add-gateway-source --logs s3://acme-lf/export/proj --connection oai=openai
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "langfuse" up_has '\"type\":\"langfuse\"' && expect "openai only" up_has '\"scope\":{\"openai\":\"all\"}'
+}
+
+t_an_empty_log_folder_is_a_warning() {
+  install_ok && touch "$FAKE_AWS_DIR/no-files" && run add-gateway-source --logs s3://acme-logs/typo
+  expect "still added ($OUT)" [ "$CODE" -eq 0 ] && expect "warns" grep -q "no log files seen at s3://acme-logs/typo/" <<< "$OUT"
 }
 
 t_no_alarm_email_is_a_clear_warning() {
@@ -539,7 +635,13 @@ t_the_same_account_map_entry_twice_changes_nothing() {
   expect "no stack update" ! log_has "update-stack" && expect "one entry" [ "$(grep -c '^GW_MAP=' "$AI_EXPORTER_STATE")" -eq 1 ]
 }
 
-TESTS=$(declare -F | awk '{print $3}' | grep '^t_')
+t_reinstalling_keeps_the_folder() {
+  install_ok; echo "custom" > "$FAKE_AWS_DIR/prefix"
+  run install --release ai-exporter-1.0.0
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "same folder" params_has "OutputPrefix=custom"
+}
+
+TESTS="${TESTS:-$(declare -F | awk '{print $3}' | grep '^t_')}"   # TESTS="t_one t_two" runs only those
 for t in $TESTS; do
   if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi
 done

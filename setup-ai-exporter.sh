@@ -3,9 +3,10 @@
 # CloudPi - AI billing exporter setup
 # =============================================================================
 # Installs the AI billing exporter in YOUR AWS account: one Lambda that collects Anthropic (Claude) and OpenAI cost and
-# usage every day, converts it to FOCUS 1.5 and writes it to a new private S3 bucket. See AI-BILLING-EXPORTER.md.
+# usage every day, converts it to FOCUS 1.5 and writes it to an S3 bucket you already have. See AI-BILLING-EXPORTER.md.
 #
-#   ./setup-ai-exporter.sh install --release ai-exporter-0.4.0 --org-id 44
+#   ./setup-ai-exporter.sh install --release ai-exporter-0.5.0 --bucket acme-billing
+#   ./setup-ai-exporter.sh add-gateway-source --logs s3://acme-llm-logs/gateway-logs
 #   ./setup-ai-exporter.sh upgrade ai-exporter-0.4.1
 #   ./setup-ai-exporter.sh set-key openai        # store a new admin key (key rotation)
 #   ./setup-ai-exporter.sh run-now               # start today's run now
@@ -41,7 +42,8 @@ usage_error() { log_error "$1"; echo "Run ./setup-ai-exporter.sh --help for the 
 DRY_RUN=false ASSUME_YES=false DELETE_DATA=false
 STACK="cloudpi-ai-exporter" REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}" RELEASE="" ORG_ID="" PROVIDERS="anthropic,openai"
 BACKFILL=2 REQUESTER_MODE="full" SCHEDULE="cron(0 6 * * ? *)" ALARM_EMAIL="" CLOUDPI_ACCOUNT="" CLOUDPI_EXTERNAL_ID=""
-CODE_BUCKET="" OUTPUT_BUCKET_NAME="" OUTPUT_PREFIX="ai-billing" POSITIONAL="" REGION_FLAG="" EXPECT_SHA="" EXPECT_TEMPLATE_SHA=""
+CODE_BUCKET="" OUTPUT_BUCKET_NAME="" OUTPUT_PREFIX="ai-billing" PREFIX_GIVEN="" POSITIONAL="" REGION_FLAG="" EXPECT_SHA="" EXPECT_TEMPLATE_SHA=""
+BUCKET_KMS="" NEW_STACK=true
 ACCOUNT="" ZIP_SHA="" ZIP_PATH="" TEMPLATE_PATH="" WORKDIR=""
 ANTHROPIC_KEY="" OPENAI_KEY=""
 trap '[ -z "$WORKDIR" ] || rm -rf "$WORKDIR"' EXIT
@@ -64,16 +66,17 @@ usage() {
 Usage: ./setup-ai-exporter.sh <command> [options]
 
 Commands
-  install            deploy the exporter (bucket, Lambda, daily schedule, secrets) and store the admin keys
+  install            deploy the exporter (Lambda, daily schedule, secrets) and store the admin keys; writes to your own bucket
   upgrade <tag>      move the Lambda to another release; settings and keys stay as they are
   set-key <provider> store a new admin key for anthropic or openai (key rotation)
   run-now            start a run now instead of waiting for the daily schedule
   status             the stack's status and the newest run log
-  uninstall          delete the stack; the bucket with the FOCUS files is kept unless --delete-data
+  uninstall          delete the stack; the bucket and its FOCUS files are kept
 
 Install options
   --release <tag>              REQUIRED. GitHub Release of cloudpi to install, for example ai-exporter-0.4.0
-  --org-id <id>                REQUIRED. Your CloudPi organization id
+  --bucket <name>              your existing S3 bucket for the FOCUS files, in this account and region (asked for if left
+                               out). The script never creates a bucket, changes its settings or deletes it
   --providers <list>           anthropic,openai (default), anthropic or openai
   --region <region>            AWS region (default: AWS_REGION or the AWS CLI's region)
   --stack <name>               CloudFormation stack name (default cloudpi-ai-exporter)
@@ -81,9 +84,9 @@ Install options
   --requester-mode <mode>      full (user ids, names, e-mails; default; CloudPi needs it) or hashed
   --schedule <expression>      daily schedule, UTC (default "cron(0 6 * * ? *)")
   --alarm-email <address>      e-mail told when a run fails
-  --output-bucket <name>       bucket for the FOCUS files (default cloudpi-ai-focus-<account>-<region>)
   --output-prefix <prefix>     folder in that bucket (default ai-billing)
-  --code-bucket <name>         bucket for the Lambda zip (default cloudpi-ai-exporter-code-<account>-<region>)
+  --code-bucket <name>         another existing bucket for the Lambda zip (default: the same bucket, in ai-exporter/)
+  --bucket-kms-key-arn <arn>   the bucket's own KMS key, if it has one (found by itself when you may read it)
   --cloudpi-account-id <id>    CloudPi's AWS account: creates the read-only role CloudPi uses to read the files
   --cloudpi-external-id <id>   required with --cloudpi-account-id
   --expect-sha256 <sha256>     install/upgrade only a zip with this SHA-256 (from CloudPi, through another channel)
@@ -91,19 +94,22 @@ Install options
                                install/upgrade only a template with this SHA-256 (use both pins together)
 
 Gateway sources (split each bill line per team / user by LLM-gateway logs; see AI-BILLING-EXPORTER.md)
-  add-gateway-source     read a gateway's logs: --name <name> --type litellm|langfuse|cloudpi_record --bucket <log bucket>
-                         --prefix <folder, LiteLLM's s3_path> and a scope: which bill lines it may split, one per provider:
-                           --openai-projects <ids> | --openai-keys <ids> | --openai-all
-                           --anthropic-workspaces <ids> | --anthropic-keys <ids> | --anthropic-all
+  add-gateway-source     read a gateway's logs: --logs s3://<bucket>/<folder> (LiteLLM's s3_bucket_name and s3_path)
+                         It is a LiteLLM source that splits every OpenAI and Anthropic bill line. Only if you need it:
+                           --name <name>   for a second gateway (default: the type)
+                           --type litellm|langfuse|cloudpi_record
+                           a narrower scope, one per provider (needed with two gateways):
+                             --openai-projects <ids> | --openai-keys <ids> | --openai-all
+                             --anthropic-workspaces <ids> | --anthropic-keys <ids> | --anthropic-all
                          optional: --kms-key-arn <arn> (an SSE-KMS log bucket), --no-person-ids <ids>
-                         --type langfuse (a Langfuse AI Gateway's Blob Storage export, JSONL): --prefix is the
+                         --type langfuse (a Langfuse AI Gateway's Blob Storage export, JSONL): the folder is the
                          export's prefix and project id (<prefix>/<project id>), and every LLM connection that bills
                          directly to OpenAI or Anthropic:
                            --connection <connection name>=openai|anthropic   (repeat it for each connection)
                          optional: --agent-key <key metadata field naming the agent> (default agent),
                          --slice-keys <key metadata fields to keep, comma-separated> (default all)
-  set-gateway-source     the same options: replace a source's settings
-  remove-gateway-source  --name <name>: stop reading it and remove its read access
+  set-gateway-source     the same options: replace a source's settings (its scope stays unless you give one)
+  remove-gateway-source  [--name <name>]: stop reading it and remove its read access
   add-account-map        --source <name> --provider anthropic|openai --account <workspace or project id>
                          and --model-id / --api-base / --key-alias (LiteLLM) or --connection <name> (Langfuse):
                          which gateway calls belong to which account
@@ -113,7 +119,7 @@ Gateway sources (split each bill line per team / user by LLM-gateway logs; see A
 General options
   --dry-run                   print what would change, change nothing
   --yes                        do not ask (uninstall)
-  --delete-data                uninstall: also delete the bucket and every FOCUS file in it
+  --delete-data                uninstall: also delete the bucket, only if an older release created it for this stack
   -h, --help
 
 Admin keys: the script asks for them with a hidden prompt. Without a terminal, set ANTHROPIC_ADMIN_KEY and/or
@@ -196,21 +202,69 @@ check_aws_identity() {
     ACCOUNT="$(query aws sts get-caller-identity --query Account --output text)"
     [ -n "$REGION" ] || REGION="$(aws configure get region 2>/dev/null || true)"
     [ -n "$REGION" ] || die "no region: pass --region or set AWS_REGION"
-    CODE_BUCKET="${CODE_BUCKET:-cloudpi-ai-exporter-code-$ACCOUNT-$REGION}"
     log_info "working as $identity, account $ACCOUNT, region $REGION"
 }
 
-ensure_code_bucket() {
-    if query aws s3api head-bucket --bucket "$CODE_BUCKET" --region "$REGION" > /dev/null 2>&1; then
-        log_info "code bucket $CODE_BUCKET exists"
-        return 0
+# The bucket is yours: the script never creates one, changes its settings or deletes it.
+choose_bucket() {  # sets OUTPUT_BUCKET_NAME, CODE_BUCKET, ORG_ID and NEW_STACK
+    local current given="${OUTPUT_BUCKET_NAME:-$GW_BUCKET}"
+    current="$(stack_output OutputBucketName)"
+    if [ -n "$current" ]; then       # this stack is installed: its bucket, folders and code bucket stay as they are
+        NEW_STACK=false
+        [ -z "$given" ] || [ "$given" = "$current" ] || die "the stack $STACK already writes to the bucket $current: leave out --bucket, or use --stack <another name> for a second install"
+        OUTPUT_BUCKET_NAME="$current"
+        CODE_BUCKET="${CODE_BUCKET:-$(stack_param CodeBucket)}"
+        ORG_ID="${ORG_ID:-$(stack_param OrgId)}"
+        [ -n "$PREFIX_GIVEN" ] || OUTPUT_PREFIX="$(stack_param OutputPrefix)"
+        [ -n "$CODE_BUCKET" ] && [ -n "$ORG_ID" ] && [ -n "$OUTPUT_PREFIX" ] || die "could not read the settings of the stack $STACK in $REGION"
+    else
+        if [ -z "$given" ]; then
+            [ -t 0 ] || usage_error "--bucket <your S3 bucket for the billing files> is required"
+            read -r -p "S3 bucket for the billing files (it must exist already): " given
+        fi
+        check_value --bucket "$given" '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$' "an S3 bucket name (without s3:// or a folder)"
+        OUTPUT_BUCKET_NAME="$given"
+        CODE_BUCKET="${CODE_BUCKET:-$given}"
+        ORG_ID="${ORG_ID:-$ACCOUNT}"
     fi
-    local create=(aws s3api create-bucket --bucket "$CODE_BUCKET" --region "$REGION")
-    [ "$REGION" = "us-east-1" ] || create+=(--create-bucket-configuration "LocationConstraint=$REGION")
-    mutate "${create[@]}"
-    mutate aws s3api put-public-access-block --bucket "$CODE_BUCKET" --region "$REGION" --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
-    mutate aws s3api put-bucket-encryption --bucket "$CODE_BUCKET" --region "$REGION" --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
-    log_done "code bucket $CODE_BUCKET created (private, encrypted)" "create the code bucket $CODE_BUCKET (private, encrypted)"
+    check_bucket "$OUTPUT_BUCKET_NAME"
+    [ "$CODE_BUCKET" = "$OUTPUT_BUCKET_NAME" ] || check_bucket "$CODE_BUCKET"
+    find_bucket_key
+    if $NEW_STACK && [ -n "$(first_file "$OUTPUT_BUCKET_NAME" "$OUTPUT_PREFIX/")" ]; then
+        log_warn "s3://$OUTPUT_BUCKET_NAME/$OUTPUT_PREFIX/ already has files. That is fine when you reinstall; if another exporter writes there, stop and pass --output-prefix <another folder>"
+    fi
+}
+
+check_bucket() {  # check_bucket <bucket>: it exists, you may use it, and it is in this region (Lambda needs that)
+    local where
+    query aws s3api head-bucket --bucket "$1" --region "$REGION" > /dev/null 2>&1 \
+        || die "cannot use the bucket $1 from $REGION: it must exist already, in that region, and your AWS user must be allowed to use it. Nothing was deployed"
+    where="$(query aws s3api get-bucket-location --bucket "$1" --region "$REGION" --query LocationConstraint --output text 2>/dev/null || true)"
+    case "$where" in None) where="us-east-1" ;; EU) where="eu-west-1" ;; esac
+    [ -z "$where" ] || [ "$where" = "$REGION" ] \
+        || die "the bucket $1 is in $where, but the exporter is being installed in $REGION: use --region $where, or a bucket in $REGION. Nothing was deployed"
+}
+
+find_bucket_key() {  # an SSE-KMS bucket with its own key: the exporter's role needs that key too
+    local algorithm="" id=""
+    if [ -z "$BUCKET_KMS" ]; then
+        read -r algorithm id <<< "$(query aws s3api get-bucket-encryption --bucket "$OUTPUT_BUCKET_NAME" --region "$REGION" \
+            --query "ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.[SSEAlgorithm,KMSMasterKeyID]" --output text 2>/dev/null || true)" || true
+        case "$algorithm:$id" in
+            aws:kms*:arn:*:key/*) BUCKET_KMS="$id" ;;
+            aws:kms*:|aws:kms*:None|aws:kms*:*alias/aws/s3) ;;       # the AWS-managed key needs no grant in this account
+            aws:kms*:*alias/*) log_warn "the bucket is encrypted with the KMS key $id: pass its ARN with --bucket-kms-key-arn, or the exporter cannot write" ;;
+            aws:kms*) BUCKET_KMS="arn:aws:kms:$REGION:$ACCOUNT:key/$id" ;;
+        esac
+    fi
+    [ -z "$BUCKET_KMS" ] || check_value --bucket-kms-key-arn "$BUCKET_KMS" '^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$' "a KMS key ARN (arn:aws:kms:<region>:<account>:key/<id>)"
+}
+
+first_file() {  # first_file <bucket> <prefix>: one key under it; empty when there is none or it cannot be listed
+    local key
+    key="$(query aws s3api list-objects-v2 --bucket "$1" --prefix "$2" --region "$REGION" --max-items 1 \
+        --query "Contents[0].Key" --output text 2>/dev/null | head -n 1 || true)"
+    [ "$key" = "None" ] || echo "$key"
 }
 
 code_key() { echo "ai-exporter/bundle-$ZIP_SHA.zip"; }
@@ -218,9 +272,9 @@ code_key() { echo "ai-exporter/bundle-$ZIP_SHA.zip"; }
 upload_zip() {
     local key; key="$(code_key)"
     if query aws s3api head-object --bucket "$CODE_BUCKET" --key "$key" --region "$REGION" > /dev/null 2>&1; then
-        log_info "$key is already in the code bucket: not uploaded again"
+        log_info "$key is already in the bucket $CODE_BUCKET: not uploaded again"
     else
-        mutate aws s3 cp "$ZIP_PATH" "s3://$CODE_BUCKET/$key" --sse AES256 --region "$REGION"
+        mutate aws s3 cp "$ZIP_PATH" "s3://$CODE_BUCKET/$key" --region "$REGION"
     fi
 }
 
@@ -248,6 +302,13 @@ stack_output() {  # stack_output <OutputKey>: empty when the stack or the output
     local value
     value="$(query aws cloudformation describe-stacks --stack-name "$STACK" --region "$REGION" \
         --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text 2>/dev/null)" || return 0
+    [ "$value" = "None" ] || echo "$value"
+}
+
+stack_param() {  # stack_param <ParameterKey>: a setting of the installed stack; empty when the stack has none by that name
+    local value
+    value="$(query aws cloudformation describe-stacks --stack-name "$STACK" --region "$REGION" \
+        --query "Stacks[0].Parameters[?ParameterKey=='$1'].ParameterValue" --output text)" || return 1
     [ "$value" = "None" ] || echo "$value"
 }
 
@@ -331,7 +392,7 @@ show_plan() {  # a dry run of today's plan: which provider-months the next run w
 # Each source's settings are kept in the stack's state file, written by this script only (so no JSON parser is
 # needed): GW_SOURCE_<name>=<its JSON>, GW_BUCKET_ / GW_PREFIX_ / GW_KMS_<name>, GW_SCOPE_<name>_<provider> for the
 # overlap check, and GW_MAP=<one account-map entry> lines. The stack's six gateway parameters are made from them.
-GW_NAME="" GW_TYPE="" GW_BUCKET="" GW_PREFIX="" GW_KMS="" GW_NO_PERSON=""
+GW_LOGS="" GW_NAME="" GW_TYPE="" GW_BUCKET="" GW_PREFIX="" GW_KMS="" GW_NO_PERSON=""
 ANT_WS="" ANT_KEYS="" ANT_ALL=false OAI_PROJ="" OAI_KEYS="" OAI_ALL=false
 MAP_SOURCE="" MAP_PROVIDER="" MAP_ACCOUNT="" MAP_MODEL="" MAP_API="" MAP_KEY_ALIAS=""
 GW_CONNECTIONS="" GW_AGENT_KEY="" GW_SLICE_KEYS=""
@@ -430,7 +491,7 @@ update_gateway_stack() {  # update_gateway_stack <state file>: change only the g
     keys="$(query aws cloudformation describe-stacks --stack-name "$STACK" --region "$REGION" \
         --query "Stacks[0].Parameters[].ParameterKey" --output text)" || die "the stack $STACK was not found in $REGION"
     [[ " $(echo $keys) " == *" GatewaySources "* ]] \
-        || die "the installed release has no gateway support: upgrade it first (./setup-ai-exporter.sh upgrade <a release with gateway sources>)"
+        || die "the installed release has no gateway support: upgrade it first (./setup-ai-exporter.sh upgrade <a release with gateway sources> --stack $STACK)"
     local new; new="$(gw_stack_params "$file")"  # Key=Value lines (no associative arrays: macOS has bash 3.2)
     new_value() { printf '%s
 ' "$new" | sed -n "s/^$1=//p"; }
@@ -471,13 +532,34 @@ gw_commit() {  # gw_commit <new state file> <what was done> <what a dry run woul
     if $DRY_RUN; then log_done "" "$3"; log_dry_run_end; return 0; fi
     cat "$1" > "$STATE_FILE"
     log_done "$2" "$3"
-    log_info "the next run reads the gateway logs; see ./setup-ai-exporter.sh status afterwards (gateway coverage)"
+    log_info "the next run reads the gateway logs; see ./setup-ai-exporter.sh status --stack $STACK afterwards (gateway coverage)"
+}
+
+gw_only_name() {  # the name of the only source; empty when there are none or several
+    local names; names="$(gw_names "$STATE_FILE")"
+    [ "$(grep -c . <<< "$names")" -ne 1 ] || echo "$names"
 }
 
 cmd_gateway_source() {  # add-gateway-source / set-gateway-source
     local mode="$1"
     load_state
-    [ -n "$GW_NAME" ] || usage_error "--name <name> is required"
+    if [ -n "$GW_LOGS" ]; then   # --logs s3://bucket/folder is --bucket and --prefix in one
+        [ -z "$GW_BUCKET$GW_PREFIX" ] || usage_error "give --logs, or --bucket and --prefix, not both"
+        [[ "$GW_LOGS" =~ ^s3://([^/]+)/(.*[^/])/*$ ]] || usage_error "--logs must be s3://<bucket>/<folder> (got '$GW_LOGS'): the folder is LiteLLM's s3_path"
+        GW_BUCKET="${BASH_REMATCH[1]}"; GW_PREFIX="${BASH_REMATCH[2]}"
+    fi
+    [ "$mode" = add ] || GW_NAME="${GW_NAME:-$(gw_only_name)}"
+    if [ -z "$GW_TYPE" ]; then
+        GW_TYPE="litellm"; [ -z "$GW_CONNECTIONS" ] || GW_TYPE="langfuse"
+        [ "$mode" = add ] || [ -z "$GW_NAME" ] \
+            || GW_TYPE="$(gw_get "$STATE_FILE" "GW_SOURCE_$GW_NAME" | sed -n 's/^{"name":"[^"]*","type":"\([^"]*\)".*/\1/p')"
+    fi
+    if [ "$mode" = add ] && [ -z "$GW_NAME" ]; then
+        GW_NAME="${GW_TYPE//_/-}"
+        [ -z "$(gw_get "$STATE_FILE" "GW_SOURCE_$GW_NAME")" ] \
+            || die "there is a gateway source $GW_NAME already: use set-gateway-source to change it, or --name <another name> to add a second one"
+    fi
+    [ -n "$GW_NAME" ] || usage_error "--name <name> is required: there is no source yet, or more than one (see list-gateway-sources)"
     check_value --name "$GW_NAME" '^[a-z0-9][a-z0-9-]{0,39}$' "lower-case letters, digits and '-', at most 40 characters"
     [[ "$GW_TYPE" =~ ^(litellm|langfuse|cloudpi_record)$ ]] || usage_error "--type must be litellm, langfuse or cloudpi_record (got '$GW_TYPE')"
     local lf_json=""
@@ -487,16 +569,25 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
     else
         [ -z "$GW_CONNECTIONS$GW_AGENT_KEY$GW_SLICE_KEYS" ] || usage_error "--connection, --agent-key and --slice-keys are for --type langfuse only"
     fi
-    [ -n "$GW_BUCKET" ] || usage_error "--bucket <log bucket> is required"
+    [ -n "$GW_BUCKET" ] || usage_error "--logs s3://<bucket>/<folder> is required: where the gateway writes its logs"
     check_value --bucket "$GW_BUCKET" '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$' "an S3 bucket name"
-    [ -n "$GW_PREFIX" ] || usage_error "--prefix <folder> is required: LiteLLM's s3_path (the exporter may read only inside it)"
+    [ -n "$GW_PREFIX" ] || usage_error "the logs' folder is required (--logs s3://<bucket>/<folder>): LiteLLM's s3_path (the exporter may read only inside it)"
     check_value --prefix "$GW_PREFIX" '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$' "a folder like gateway-logs (no leading or trailing /)"
     [ -z "$GW_KMS" ] || check_value --kms-key-arn "$GW_KMS" '^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$' "a KMS key ARN (arn:aws:kms:<region>:<account>:key/<id>)"
     [ -z "$GW_NO_PERSON" ] || check_value --no-person-ids "$GW_NO_PERSON" "$GW_ID_LIST" "a comma-separated list of ids"
     local ant oai
     ant="$(gw_scope_rule anthropic "$ANT_WS" "$ANT_KEYS" "$ANT_ALL")" || exit $?
     oai="$(gw_scope_rule openai "$OAI_PROJ" "$OAI_KEYS" "$OAI_ALL")" || exit $?
-    [ -n "$ant$oai" ] || usage_error "a scope is required: which bill lines this gateway may split (--openai-projects, --anthropic-workspaces, --*-keys or --*-all)"
+    if [ -z "$ant$oai" ] && [ "$mode" = set ]; then   # no scope given: keep the one it has, never widen it silently
+        ant="$(gw_get "$STATE_FILE" "GW_SCOPE_${GW_NAME}_anthropic")"; oai="$(gw_get "$STATE_FILE" "GW_SCOPE_${GW_NAME}_openai")"
+    elif [ -z "$ant$oai" ]; then                       # every bill line of the providers the logs can name
+        ant="all"; oai="all"
+        if [ "$GW_TYPE" = langfuse ]; then
+            [[ ",$GW_CONNECTIONS," == *"=anthropic,"* ]] || ant=""
+            [[ ",$GW_CONNECTIONS," == *"=openai,"* ]] || oai=""
+        fi
+        log_info "these logs split every bill line of:${oai:+ OpenAI}${ant:+ Anthropic}"
+    fi
     local exists; exists="$(gw_get "$STATE_FILE" "GW_SOURCE_$GW_NAME")"
     [ "$mode" = add ] && [ -n "$exists" ] && die "a gateway source $GW_NAME already exists: use set-gateway-source to change it"
     [ "$mode" = set ] && [ -z "$exists" ] && die "there is no gateway source $GW_NAME: use add-gateway-source"
@@ -508,6 +599,8 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
         fi
     fi
     need_tool aws
+    [ -n "$(first_file "$GW_BUCKET" "$GW_PREFIX/")" ] \
+        || log_warn "no log files seen at s3://$GW_BUCKET/$GW_PREFIX/ (or you may not list that bucket): check the bucket and folder"
     WORKDIR="$(mktemp -d)"
     local new name other; new="$(private_file ai-exporter-state)"; cat "$STATE_FILE" > "$new"
     gw_drop "$new" "$GW_NAME" keep-map   # changing a source keeps its account map; remove-gateway-source drops it
@@ -531,7 +624,7 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
             local mine; [ "$p" = anthropic ] && mine="$ant" || mine="$oai"
             other="$(gw_get "$new" "GW_SCOPE_${name}_$p")"
             [ -z "$mine" ] || [ -z "$other" ] || ! gw_overlaps "$mine" "$other" \
-                || die "the $p scope of $GW_NAME would overlap the gateway source $name: a bill line may be split by one gateway only (two sources of one provider also need the same kind of scope: workspaces / projects, or API keys)"
+                || die "the $p scope of $GW_NAME would overlap the gateway source $name: a bill line may be split by one gateway only (two sources of one provider also need the same kind of scope: workspaces / projects, or API keys). With two gateways, give each its own scope: --openai-projects / --anthropic-workspaces"
         done
     done
     local scope="" json
@@ -552,6 +645,7 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
 
 cmd_remove_gateway_source() {
     load_state
+    GW_NAME="${GW_NAME:-$(gw_only_name)}"
     [ -n "$GW_NAME" ] || usage_error "--name <name> is required"
     [ -n "$(gw_get "$STATE_FILE" "GW_SOURCE_$GW_NAME")" ] || die "there is no gateway source $GW_NAME (see list-gateway-sources)"
     need_tool aws
@@ -611,20 +705,9 @@ cmd_list_gateway_sources() {
 }
 
 # -- commands --------------------------------------------------------------------------------------------------------
-# A new stack creates its FOCUS bucket, and the bucket is kept when a stack is deleted (DeletionPolicy Retain): a
-# reinstall under the same name would fail deep inside CloudFormation. Say so before anything is deployed.
-check_kept_bucket() {
-    [ -z "$(stack_output OutputBucketName)" ] || return 0      # this stack already owns its bucket
-    local bucket="${OUTPUT_BUCKET_NAME:-cloudpi-ai-focus-$ACCOUNT-$REGION}"
-    if query aws s3api head-bucket --bucket "$bucket" --region "$REGION" > /dev/null 2>&1; then
-        die "the bucket $bucket already exists (kept from an earlier install?): pass --output-bucket <another name>, or delete it first (its FOCUS files go with it). Nothing was deployed"
-    fi
-}
-
 cmd_install() {
     [ -n "$RELEASE" ] || usage_error "--release <tag> is required"
-    [ -n "$ORG_ID" ] || usage_error "--org-id <id> is required"
-    check_value --org-id "$ORG_ID" '^[A-Za-z0-9_-]+$' "letters, digits, '_' or '-'"
+    [ -z "$ORG_ID" ] || check_value --org-id "$ORG_ID" '^[A-Za-z0-9_-]+$' "letters, digits, '_' or '-'"
     [[ "$PROVIDERS" =~ ^(anthropic|openai)(,(anthropic|openai))?$ ]] || usage_error "--providers must be anthropic, openai or anthropic,openai (got '$PROVIDERS')"
     check_value --backfill-months "$BACKFILL" '^([0-9]|[1-9][0-9]|1[01][0-9]|120)$' "a whole number from 0 to 120"
     check_value --requester-mode "$REQUESTER_MODE" '^(full|hashed)$' "full or hashed"
@@ -642,13 +725,15 @@ cmd_install() {
     if [ -z "$ALARM_EMAIL" ]; then
         log_warn "no --alarm-email: a failed run raises the CloudWatch alarm, but nobody is told. Add --alarm-email <address>, or watch the stack's CloudWatch alarm yourself"
     fi
-    # Ask for the keys first, so a missing key stops the install before anything is created.
+    check_aws_identity
+    choose_bucket
+    # Ask for the keys now, so a missing key stops the install before anything is created.
     if provider_on anthropic; then ANTHROPIC_KEY="$(read_key anthropic)"; fi
     if provider_on openai; then OPENAI_KEY="$(read_key openai)"; fi
     WORKDIR="$(mktemp -d)"
-    check_aws_identity
     fetch_release "$RELEASE"
-    ensure_code_bucket
+    grep -q "ExistingBucketName" "$TEMPLATE_PATH" || ! $NEW_STACK \
+        || die "release $RELEASE is too old for this script: it can't write to a bucket of yours. Use ai-exporter-0.5.0 or newer"
     upload_zip
     local enable_anthropic=false enable_openai=false
     provider_on anthropic && enable_anthropic=true
@@ -656,10 +741,10 @@ cmd_install() {
     local params=("OrgId=$ORG_ID" "CodeBucket=$CODE_BUCKET" "CodeKey=$(code_key)" "EnableAnthropic=$enable_anthropic"
                   "EnableOpenAI=$enable_openai" "BackfillMonths=$BACKFILL" "RequesterMode=$REQUESTER_MODE"
                   "ScheduleExpression=$SCHEDULE" "OutputPrefix=$OUTPUT_PREFIX")
-    [ -z "$OUTPUT_BUCKET_NAME" ] || params+=("OutputBucketName=$OUTPUT_BUCKET_NAME")
+    ! $NEW_STACK || params+=("ExistingBucketName=$OUTPUT_BUCKET_NAME")   # an installed stack keeps the bucket it has
+    [ -z "$BUCKET_KMS" ] || params+=("OutputKmsKeyArn=$BUCKET_KMS")
     [ -z "$ALARM_EMAIL" ] || params+=("AlarmEmail=$ALARM_EMAIL")
     [ -z "$CLOUDPI_ACCOUNT" ] || params+=("CloudPiAccountId=$CLOUDPI_ACCOUNT" "CloudPiExternalId=$CLOUDPI_EXTERNAL_ID")
-    check_kept_bucket
     deploy_stack "${params[@]}"
     [ -z "$ANTHROPIC_KEY" ] || store_key anthropic "$ANTHROPIC_KEY"
     [ -z "$OPENAI_KEY" ] || store_key openai "$OPENAI_KEY"
@@ -667,9 +752,10 @@ cmd_install() {
     save_state
     show_plan
     if $DRY_RUN; then log_dry_run_end; return 0; fi
-    local bucket; bucket="$(stack_output OutputBucketName)"
-    log_info "installed. Files go to s3://${bucket:-<output bucket>}/$OUTPUT_PREFIX/ every day at the scheduled time."
-    log_info "start a run now with: ./setup-ai-exporter.sh run-now"
+    log_info "installed. Files go to s3://$OUTPUT_BUCKET_NAME/$OUTPUT_PREFIX/ every day at the scheduled time."
+    local role; role="$(stack_output CloudPiReadRoleArn)"
+    log_info "for CloudPi's onboarding screen: bucket $OUTPUT_BUCKET_NAME, folder $OUTPUT_PREFIX/org=$ORG_ID${role:+, role $role}"
+    log_info "start a run now with: ./setup-ai-exporter.sh run-now --stack $STACK"
 }
 
 cmd_upgrade() {
@@ -679,7 +765,7 @@ cmd_upgrade() {
     WORKDIR="$(mktemp -d)"
     check_aws_identity
     fetch_release "$POSITIONAL"
-    ensure_code_bucket
+    check_bucket "$CODE_BUCKET"
     upload_zip
     # Only the code changes; CloudFormation keeps every other setting as it is.
     deploy_stack "CodeBucket=$CODE_BUCKET" "CodeKey=$(code_key)"
@@ -711,7 +797,7 @@ cmd_run_now() {
     mutate aws lambda invoke --invocation-type Event --function-name "$fn" --payload '{"mode": "plan"}' \
         --cli-binary-format raw-in-base64-out --region "$REGION" "$WORKDIR/run.json" > /dev/null
     if $DRY_RUN; then log_done "" "start a run of $fn now"; log_dry_run_end; return 0; fi
-    log_info "run started; see ./setup-ai-exporter.sh status in a few minutes"
+    log_info "run started; see ./setup-ai-exporter.sh status --stack $STACK in a few minutes"
 }
 
 cmd_status() {
@@ -744,6 +830,13 @@ cmd_uninstall() {
     local bucket answer what versioning
     bucket="$(stack_output OutputBucketName)"
     what="the stack $STACK in $REGION"
+    # Only a bucket this stack itself created (older releases) may ever be deleted, and only on CloudFormation's word.
+    if $DELETE_DATA && [ -n "$bucket" ]; then
+        local owned
+        owned="$(query aws cloudformation describe-stack-resource --stack-name "$STACK" --region "$REGION" \
+            --logical-resource-id OutputBucket --query StackResourceDetail.PhysicalResourceId --output text 2>/dev/null || true)"
+        [ "$owned" = "$bucket" ] || die "the bucket $bucket is your own, so this script will not delete it: nothing was deleted. Uninstall without --delete-data, then delete the folders $(stack_output OutputPrefix)/ and ai-exporter/ in it yourself if you no longer need them"
+    fi
     if $DELETE_DATA && [ -n "$bucket" ]; then
         what="$what AND all FOCUS billing files in s3://$bucket (this cannot be undone)"
         # Checked before anything is deleted: s3 rm leaves old versions behind, so delete-bucket would fail later.
@@ -765,9 +858,9 @@ cmd_uninstall() {
         mutate aws s3 rm "s3://$bucket" --recursive --region "$REGION"
         mutate aws s3api delete-bucket --bucket "$bucket" --region "$REGION"
     elif [ -n "$bucket" ]; then
-        log_info "the bucket $bucket and its FOCUS files are kept (delete them with --delete-data)"
+        log_info "the bucket $bucket and its FOCUS files are kept"
     fi
-    log_info "the code bucket $CODE_BUCKET is kept; delete it yourself if it is no longer needed"
+    log_info "the Lambda zips in s3://$CODE_BUCKET/ai-exporter/ are kept; delete them yourself if you no longer need them"
     $DRY_RUN || rm -f "$STATE_FILE"
 }
 
@@ -793,12 +886,14 @@ main() {
             --schedule) need_value "$@"; SCHEDULE="$2"; shift 2 ;;
             --alarm-email) need_value "$@"; ALARM_EMAIL="$2"; shift 2 ;;
             --output-bucket) need_value "$@"; OUTPUT_BUCKET_NAME="$2"; shift 2 ;;
-            --output-prefix) need_value "$@"; OUTPUT_PREFIX="$2"; shift 2 ;;
+            --output-prefix) need_value "$@"; OUTPUT_PREFIX="$2"; PREFIX_GIVEN=1; shift 2 ;;
             --code-bucket) need_value "$@"; CODE_BUCKET="$2"; shift 2 ;;
             --cloudpi-account-id) need_value "$@"; CLOUDPI_ACCOUNT="$2"; shift 2 ;;
             --cloudpi-external-id) need_value "$@"; CLOUDPI_EXTERNAL_ID="$2"; shift 2 ;;
             --expect-sha256) need_value "$@"; EXPECT_SHA="$2"; shift 2 ;;
             --expect-template-sha256) need_value "$@"; EXPECT_TEMPLATE_SHA="$2"; shift 2 ;;
+            --logs) need_value "$@"; GW_LOGS="$2"; shift 2 ;;
+            --bucket-kms-key-arn) need_value "$@"; BUCKET_KMS="$2"; shift 2 ;;
             --name) need_value "$@"; GW_NAME="$2"; shift 2 ;;
             --type) need_value "$@"; GW_TYPE="$2"; shift 2 ;;
             --bucket) need_value "$@"; GW_BUCKET="$2"; shift 2 ;;

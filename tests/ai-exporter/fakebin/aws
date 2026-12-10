@@ -13,6 +13,10 @@ case "$args" in
   "configure get region"*) echo "us-east-1" ;;
   "s3api head-bucket"*) [ -f "$FAKE_AWS_DIR/bucket-$(arg_after --bucket "$@")" ] || exit 254 ;;
   "s3api create-bucket"*) touch "$FAKE_AWS_DIR/bucket-$(arg_after --bucket "$@")" ;;
+  "s3api get-bucket-location"*) cat "$FAKE_AWS_DIR/bucket-location" 2>/dev/null || echo "None" ;;
+  "s3api get-bucket-encryption"*) cat "$FAKE_AWS_DIR/bucket-encryption" 2>/dev/null || printf 'AES256\tNone\n' ;;
+  "cloudformation describe-stack-resource "*) [ -f "$FAKE_AWS_DIR/own-bucket" ] && exit 254; echo "cloudpi-ai-focus-123456789012-us-east-1" ;;
+  "s3api list-objects-v2"*"Contents[0].Key"*) [ -f "$FAKE_AWS_DIR/no-files" ] && echo "None" || echo "some/file" ;;
   "s3api head-object"*) exit 254 ;;
   "s3api get-bucket-versioning"*)
     [ -f "$FAKE_AWS_DIR/versioning-denied" ] && { echo "An error occurred (AccessDenied)" >&2; exit 254; }
@@ -24,6 +28,8 @@ case "$args" in
   "cloudformation deploy"*)
     src="$(arg_after --parameter-overrides "$@")"
     [ "${src#file://}" = "$src" ] || cp "${src#file://}" "$FAKE_AWS_DIR/deploy-params.json"
+    grep -o 'ExistingBucketName=[^"]*' "$FAKE_AWS_DIR/deploy-params.json" 2>/dev/null | cut -d= -f2 > "$FAKE_AWS_DIR/own" || true
+    [ ! -s "$FAKE_AWS_DIR/own" ] || cp "$FAKE_AWS_DIR/own" "$FAKE_AWS_DIR/own-bucket"
     touch "$FAKE_AWS_DIR/stack" ;;
   "cloudformation describe-stacks"*)
     [ -f "$FAKE_AWS_DIR/stack" ] || { echo "An error occurred (ValidationError): Stack does not exist" >&2; exit 254; }
@@ -33,11 +39,14 @@ case "$args" in
         printf 'OrgId\tCodeBucket\tCodeKey\tEnableAnthropic\tEnableOpenAI\tCloudPiExternalId'
         [ -f "$FAKE_AWS_DIR/no-gateway-params" ] || printf '\tGatewaySources\tGatewayAccountMap\tGatewayLogBucketArns\tGatewayLogObjectArns\tGatewayLogPrefixes\tGatewayKmsKeyArns'
         echo ;;
+      *"'CodeBucket'"*) cat "$FAKE_AWS_DIR/own-bucket" 2>/dev/null || echo "cloudpi-ai-exporter-code-123456789012-us-east-1" ;;
+      *"'OutputPrefix'"*) cat "$FAKE_AWS_DIR/prefix" 2>/dev/null || echo "ai-billing" ;;
+      *"'OrgId'"*) [ -f "$FAKE_AWS_DIR/own-bucket" ] && echo "123456789012" || echo "44" ;;
       *StackStatus*) echo "CREATE_COMPLETE" ;;
       *FunctionName*) echo "cloudpi-ai-exporter-exporter" ;;
       *AnthropicSecretArn*) [ -f "$FAKE_AWS_DIR/no-anthropic" ] && echo "None" || echo "arn:aws:secretsmanager:us-east-1:123456789012:secret:cloudpi-ai-exporter/anthropic-AbCdEf" ;;
       *OpenAISecretArn*) echo "arn:aws:secretsmanager:us-east-1:123456789012:secret:cloudpi-ai-exporter/openai-GhIjKl" ;;
-      *OutputBucketName*) echo "cloudpi-ai-focus-123456789012-us-east-1" ;;
+      *OutputBucketName*) cat "$FAKE_AWS_DIR/own-bucket" 2>/dev/null || echo "cloudpi-ai-focus-123456789012-us-east-1" ;;
       *OutputPrefix*) echo "ai-billing" ;;
       *) echo "None" ;;
     esac ;;
