@@ -25,19 +25,30 @@ case "$args" in
   "stack group create"*)
     src="$(arg_after --parameters "$@")"; src="${src#@}"
     if grep -q '"uninstalling": {"value": true}' "$src"; then cp "$src" "$FAKE_AZ_DIR/uninstall-params.json"
-    else cp "$src" "$FAKE_AZ_DIR/params.json"; fi
+    else cp "$src" "$FAKE_AZ_DIR/params.json"; cp "$src" "$FAKE_AZ_DIR/deployed.json"; fi   # deployed.json: what the stack says of itself
     [ -f "$FAKE_AZ_DIR/deploy-fails" ] && { echo "ERROR: InvalidTemplateDeployment" >&2; exit 1; }
     touch "$FAKE_AZ_DIR/stack" ;;
+  "stack group list"*)
+    [ -f "$FAKE_AZ_DIR/stack-list-fails" ] && { echo "ERROR: Connection aborted" >&2; exit 1; }
+    [ ! -f "$FAKE_AZ_DIR/stack" ] || echo cloudpi-ai-exporter ;;
   "stack group show"*)
     [ -f "$FAKE_AZ_DIR/stack" ] || { echo "ERROR: (DeploymentStackNotFound)" >&2; exit 3; }
+    param() { sed -n "s/^  \"$1\": {\"value\": \"\([^\"]*\)\".*/\1/p" "$FAKE_AZ_DIR/deployed.json" 2>/dev/null; }
+    OWN="$(param existingOutputAccount)"; [ ! -f "$FAKE_AZ_DIR/own" ] || OWN=""   # "own": a stack an older release made
     case "$(arg_after --query "$@")" in
+      outputs.outputAccountKind.value) [ -n "$OWN" ] && echo existing || echo None ;;
+      parameters.orgId.value) param orgId ;;
+      outputs.outputPrefix.value) param outputPrefix ;;
+      "resources[].id")
+        echo "/subscriptions/$SUB/resourceGroups/x/providers/Microsoft.Storage/storageAccounts/aihostabc123"
+        [ -n "$OWN" ] || echo "/subscriptions/$SUB/resourceGroups/x/providers/Microsoft.Storage/storageAccounts/aifocusabc123" ;;
       provisioningState) echo "succeeded" ;;
       outputs.functionAppName.value) echo "cloudpi-ai-exporter-abc123" ;;
       outputs.hostAccountName.value) echo "aihostabc123" ;;
       outputs.keyVaultName.value) echo "aiexp-abc123" ;;
       outputs.queueName.value) echo "ai-exporter-runs" ;;
-      outputs.outputAccountName.value) echo "aifocusabc123" ;;
-      outputs.outputContainer.value) echo "ai-focus" ;;
+      outputs.outputAccountName.value) echo "${OWN:-aifocusabc123}" ;;
+      outputs.outputContainer.value) param outputContainer ;;
       outputs.outputPrefix.value) echo "ai-billing" ;;
       outputs.anthropicSecretName.value) [ -f "$FAKE_AZ_DIR/no-anthropic" ] && echo "" || echo "anthropic-admin-key" ;;
       outputs.openAISecretName.value) echo "openai-admin-key" ;;
@@ -45,6 +56,12 @@ case "$args" in
       *) echo "None" ;;
     esac ;;
   "stack group delete"*) rm -f "$FAKE_AZ_DIR/stack" ;;
+  "storage account show"*primaryEndpoints*)   # the customer's own account for the FOCUS files
+    [ -f "$FAKE_AZ_DIR/no-focus-account" ] && { echo "ERROR: (ResourceNotFound) The storage account was not found." >&2; exit 3; }
+    name="$(arg_after --name "$@")"
+    printf '/subscriptions/%s/resourceGroups/data-rg/providers/Microsoft.Storage/storageAccounts/%s\thttps://%s.blob.core.windows.net/\t%s\t%s\r\n' "$SUB" "$name" "$name" \
+      "$([ -f "$FAKE_AZ_DIR/flat" ] && echo null || echo true)" "$([ -f "$FAKE_AZ_DIR/firewall" ] && echo Deny || echo Allow)" ;;
+  "storage container-rm show"*) [ -f "$FAKE_AZ_DIR/no-container" ] && exit 3; : ;;
   "storage account show"*)   # a gateway source's log account, in resource group logs-rg of the given subscription
     [ -f "$FAKE_AZ_DIR/no-log-account" ] && { echo "ERROR: (ResourceNotFound) The storage account was not found." >&2; exit 3; }
     echo "/subscriptions/$(arg_after --subscription "$@")/resourceGroups/logs-rg/providers/Microsoft.Storage/storageAccounts/$(arg_after --name "$@")" ;;
@@ -66,6 +83,7 @@ case "$args" in
   "keyvault purge"*) [ -f "$FAKE_AZ_DIR/purge-fails" ] && exit 1; : ;;
   "functionapp deployment source config-zip"*) arg_after --src "$@" > "$FAKE_AZ_DIR/deployed-zip" ;;
   "storage message put"*) arg_after --content "$@" > "$FAKE_AZ_DIR/queue-message" ;;
+  "storage blob list"*"--num-results 1"*) [ -f "$FAKE_AZ_DIR/no-files" ] && echo 0 || echo 1 ;;
   "storage blob list"*"sort_by"*) [ -f "$FAKE_AZ_DIR/no-runs" ] || echo "$RUN/openai-2026-11.json" ;;
   "storage blob list"*) printf '%s\t%s\n' "$RUN/anthropic-2026-11.json" "$RUN/openai-2026-11.json" ;;
   "storage blob download"*)

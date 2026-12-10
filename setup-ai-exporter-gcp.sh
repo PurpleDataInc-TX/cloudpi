@@ -3,16 +3,16 @@
 # CloudPi - AI billing exporter setup, GCP edition
 # =============================================================================
 # Installs the AI billing exporter in YOUR Google Cloud project: one Cloud Run job that collects Anthropic (Claude)
-# and OpenAI cost and usage every day, converts it to FOCUS 1.5 and writes it to a new private GCS bucket. The same
-# exporter and the same commands as setup-ai-exporter.sh on AWS. See AI-BILLING-EXPORTER.md.
+# and OpenAI cost and usage every day, converts it to FOCUS 1.5 and writes it to a GCS bucket you already have. The
+# same exporter and the same commands as setup-ai-exporter.sh on AWS. See AI-BILLING-EXPORTER.md.
 #
-#   ./setup-ai-exporter-gcp.sh install --release ai-exporter-0.4.0 --org-id 44 --region us-central1
+#   ./setup-ai-exporter-gcp.sh install --release ai-exporter-0.5.0 --bucket acme-billing --region us-central1
 #   ./setup-ai-exporter-gcp.sh upgrade ai-exporter-0.4.1
 #   ./setup-ai-exporter-gcp.sh set-key openai        # store a new admin key (key rotation)
 #   ./setup-ai-exporter-gcp.sh run-now               # start today's run now
 #   ./setup-ai-exporter-gcp.sh status
 #   ./setup-ai-exporter-gcp.sh uninstall [--delete-data]
-#   ./setup-ai-exporter-gcp.sh add-gateway-source --name litellm --type litellm --bucket acme-llm-logs --openai-all
+#   ./setup-ai-exporter-gcp.sh add-gateway-source --logs gs://acme-llm-logs/gateway-logs
 #
 # The release's GCP package (ai-exporter-gcp-<version>.tar.gz: a Dockerfile, the exporter and its pinned versions) is
 # downloaded into ./ai-exporter/<tag>, checked against the SHA-256 in the release manifest (pin it with
@@ -37,7 +37,8 @@ RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC
 
 DRY_RUN=false ASSUME_YES=false DELETE_DATA=false
 STACK="cloudpi-ai-exporter" PROJECT="" REGION="" RELEASE="" ORG_ID="" PROVIDERS="anthropic,openai" BACKFILL=2
-REQUESTER_MODE="full" SCHEDULE="0 6 * * *" ALARM_EMAIL="" OUTPUT_BUCKET="" OUTPUT_PREFIX="ai-billing" CLOUDPI_SA=""
+REQUESTER_MODE="full" SCHEDULE="0 6 * * *" ALARM_EMAIL="" OUTPUT_BUCKET="" OUTPUT_PREFIX="ai-billing" PREFIX_GIVEN="" CLOUDPI_SA=""
+BUCKET_KIND=""   # "existing": the bucket is yours (the script never changes or deletes it); empty: an older release made it
 POSITIONAL="" EXPECT_SHA="" SOURCE_PATH="" SOURCE_SHA="" WORKDIR="" ACCOUNT=""
 ANTHROPIC_KEY="" OPENAI_KEY=""
 SECRET_anthropic="" SECRET_openai=""   # the stack's Secret Manager secrets (resolve_secret_ids)
@@ -86,30 +87,32 @@ usage() {
 Usage: ./setup-ai-exporter-gcp.sh <command> [options]
 
 Commands
-  install            deploy the exporter (bucket, Cloud Run job, daily schedule, secrets, alert) and store the admin keys
+  install            deploy the exporter (Cloud Run job, daily schedule, secrets, alert); writes to your own bucket
   upgrade <tag>      move the job to another release; settings and keys stay as they are
   set-key <provider> store a new admin key for anthropic or openai (key rotation)
   run-now            start a run now instead of waiting for the daily schedule
   status             the job's last executions and the newest run logs
-  uninstall          delete everything; the bucket with the FOCUS files is kept unless --delete-data
+  uninstall          delete everything; the bucket and its FOCUS files are kept
 
 Gateway sources (split each bill line per team / user by LLM-gateway logs; see AI-BILLING-EXPORTER.md)
-  add-gateway-source     read a gateway's logs: --name <name> --type litellm|langfuse|cloudpi_record --bucket <log bucket>
-                         (LiteLLM's GCS_BUCKET_NAME; its folder, if any, as --prefix) and a scope: which bill lines
-                         it may split, one per provider:
-                           --openai-projects <ids> | --openai-keys <ids> | --openai-all
-                           --anthropic-workspaces <ids> | --anthropic-keys <ids> | --anthropic-all
-                         optional: --prefix <folder> (only that folder is read), --no-person-ids <ids>
+  add-gateway-source     read a gateway's logs: --logs gs://<bucket>[/<folder>] (LiteLLM's GCS_BUCKET_NAME)
+                         It is a LiteLLM source that splits every OpenAI and Anthropic bill line. Only if you need it:
+                           --name <name>   for a second gateway (default: the type)
+                           --type litellm|langfuse|cloudpi_record
+                           a narrower scope, one per provider (needed with two gateways):
+                             --openai-projects <ids> | --openai-keys <ids> | --openai-all
+                             --anthropic-workspaces <ids> | --anthropic-keys <ids> | --anthropic-all
+                         optional: --no-person-ids <ids>
                          The job's service account gets Storage Object Viewer on that bucket: you need permission to
                          change the bucket's IAM policy.
-                         --type langfuse (a Langfuse AI Gateway's Blob Storage export, JSONL): --prefix is the
+                         --type langfuse (a Langfuse AI Gateway's Blob Storage export, JSONL): the folder is the
                          export's prefix and project id (<prefix>/<project id>), and every LLM connection that bills
                          directly to OpenAI or Anthropic:
                            --connection <connection name>=openai|anthropic   (repeat it for each connection)
                          optional: --agent-key <key metadata field naming the agent> (default agent),
                          --slice-keys <key metadata fields to keep, comma-separated> (default all)
-  set-gateway-source     the same options: replace a source's settings
-  remove-gateway-source  --name <name>: stop reading it and remove its read access
+  set-gateway-source     the same options: replace a source's settings (its scope stays unless you give one)
+  remove-gateway-source  [--name <name>]: stop reading it and remove its read access
   add-account-map        --source <name> --provider anthropic|openai --account <workspace or project id>
                          and --model-id / --api-base / --key-alias (LiteLLM) or --connection <name> (Langfuse):
                          which gateway calls belong to which account
@@ -118,7 +121,9 @@ Gateway sources (split each bill line per team / user by LLM-gateway logs; see A
 
 Install options
   --release <tag>              REQUIRED. GitHub Release of cloudpi to install, for example ai-exporter-0.4.0
-  --org-id <id>                REQUIRED. Your CloudPi organization id
+  --bucket <name>              your existing GCS bucket for the FOCUS files (asked for if left out). The script never
+                               creates a bucket, changes its settings or deletes it; it only gives the job access to
+                               the exporter's folder in it
   --region <region>            REQUIRED. Cloud Run region, for example us-central1; it must also offer Cloud Scheduler
   --project <id>               project to install into (default: gcloud's current project)
   --providers <list>           anthropic,openai (default), anthropic or openai
@@ -127,16 +132,15 @@ Install options
   --requester-mode <mode>      full (user ids, names, e-mails; default; CloudPi needs it) or hashed
   --schedule <expression>      daily schedule, cron, UTC (default "0 6 * * *")
   --alarm-email <address>      e-mail told when a run fails
-  --output-bucket <name>       bucket for the FOCUS files (default <stack>-focus-<project>)
   --output-prefix <prefix>     folder in that bucket (default ai-billing)
   --cloudpi-service-account <email>
-                               the service account CloudPi reads the files with: read-only access to the bucket
+                               the service account CloudPi reads the files with: read-only access to that folder
   --expect-sha256 <sha256>     install/upgrade only a GCP package with this SHA-256 (from CloudPi)
 
 General options
   --dry-run                    print what would change, change nothing
   --yes                        do not ask (uninstall)
-  --delete-data                uninstall: also delete the bucket and every FOCUS file in it
+  --delete-data                uninstall: also delete the bucket, only if an older release created it for this stack
   -h, --help
 
 Admin keys: the script asks for them with a hidden prompt. Without a terminal, set ANTHROPIC_ADMIN_KEY and/or
@@ -363,26 +367,61 @@ ensure_secret() {  # ensure_secret <provider>: the secret, readable by the job's
         --role roles/secretmanager.secretAccessor || die "could not let the job read the secret $id"
 }
 
-ensure_bucket() {
-    if query storage buckets describe "gs://$OUTPUT_BUCKET" --format='value(name)' > /dev/null 2>&1; then
-        # ours when this stack is installed, or when an install of this stack created it and then failed (its label)
-        local owner; owner="$(query storage buckets describe "gs://$OUTPUT_BUCKET" --format='value(labels.managed-by)' 2>/dev/null || true)"
-        [ -f "$STATE_FILE" ] || [ "$owner" = "$STACK" ] || die "the bucket $OUTPUT_BUCKET already exists (kept from an earlier install?): pass --output-bucket <another name>, or delete it first (its FOCUS files go with it). Nothing was deployed"
-        log_info "bucket $OUTPUT_BUCKET exists"
+# The bucket is yours: the script never creates one, changes its settings or deletes it.
+choose_bucket() {  # sets OUTPUT_BUCKET, ORG_ID and BUCKET_KIND
+    local given="${OUTPUT_BUCKET:-$GW_BUCKET}"
+    if [ -f "$STATE_FILE" ]; then    # this stack is installed: its bucket and folders stay as they are
+        local current; current="$(state_get OUTPUT_BUCKET)"
+        [ -z "$given" ] || [ "$given" = "$current" ] || die "the stack $STACK already writes to the bucket $current: leave out --bucket, or use --stack <another name> for a second install"
+        OUTPUT_BUCKET="$current"; BUCKET_KIND="$(state_get BUCKET_KIND)"
+        ORG_ID="${ORG_ID:-$(state_get ORG_ID)}"
+        [ -n "$PREFIX_GIVEN" ] || OUTPUT_PREFIX="$(state_get OUTPUT_PREFIX)"
     else
-        mutate storage buckets create "gs://$OUTPUT_BUCKET" --location "$REGION" --labels "managed-by=$STACK" --uniform-bucket-level-access \
-            --public-access-prevention > /dev/null || die "could not create the bucket $OUTPUT_BUCKET"
-        log_done "bucket $OUTPUT_BUCKET created (private, uniform access)" "create the bucket $OUTPUT_BUCKET (private, uniform access)"
+        if [ -z "$given" ]; then
+            [ -t 0 ] || usage_error "--bucket <your GCS bucket for the billing files> is required"
+            read -r -p "GCS bucket for the billing files (it must exist already): " given
+        fi
+        OUTPUT_BUCKET="$given"; BUCKET_KIND="existing"
+        ORG_ID="${ORG_ID:-$PROJECT}"
     fi
-    local rule; rule="$(private_file ai-exporter-lifecycle)"
-    printf '{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 90, "matchesPrefix": ["%s/_runs/"]}}]}\n' \
-        "$(json_escape "$OUTPUT_PREFIX")" > "$rule"
-    mutate storage buckets update "gs://$OUTPUT_BUCKET" --lifecycle-file "$(gc_path "$rule")" > /dev/null
+    check_value --bucket "$OUTPUT_BUCKET" '^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$' "a GCS bucket name (without gs:// or a folder)"
+    query storage buckets describe "gs://$OUTPUT_BUCKET" --format='value(name)' > /dev/null 2>&1 \
+        || die "cannot use the bucket $OUTPUT_BUCKET: it must exist already, and $ACCOUNT must be allowed to see it. Nothing was deployed"
+    [ "$BUCKET_KIND" = existing ] || return 0
+    # access to one folder only needs uniform bucket-level access (the default for new buckets)
+    [ "$(query storage buckets describe "gs://$OUTPUT_BUCKET" --format='value(uniform_bucket_level_access)' 2>/dev/null || true)" != "False" ] \
+        || die "the bucket $OUTPUT_BUCKET does not use uniform bucket-level access, so the job cannot be limited to its own folder: turn it on, or use another bucket. Nothing was deployed"
+    if [ ! -f "$STATE_FILE" ] && [ -n "$(first_file "$OUTPUT_BUCKET" "$OUTPUT_PREFIX/")" ]; then
+        log_warn "gs://$OUTPUT_BUCKET/$OUTPUT_PREFIX/ already has files. That is fine when you reinstall; if another exporter writes there, stop and pass --output-prefix <another folder>"
+    fi
+}
+
+first_file() {  # first_file <bucket> <prefix>: one name under it; empty when there is none or it cannot be listed
+    query storage ls "gs://$1/$2" 2>/dev/null | head -n 1 || true
+}
+
+ensure_bucket() {  # who may use the bucket
+    local job_role="roles/storage.objectAdmin" condition=(--condition=None)
+    if [ "$BUCKET_KIND" = existing ]; then
+        # Your own bucket: only inside the exporter's folder (and the names of the bucket's files, which GCS cannot
+        # limit to a folder).
+        local file; file="$(private_file ai-exporter-condition)"
+        printf '{"title": "AI billing exporter folder", "expression": "resource.name == \\"projects/_/buckets/%s\\" || resource.name.startsWith(\\"projects/_/buckets/%s/objects/%s/\\")"}\n' \
+            "$OUTPUT_BUCKET" "$OUTPUT_BUCKET" "$OUTPUT_PREFIX" > "$file"
+        condition=(--condition-from-file "$(gc_path "$file")"); job_role="roles/storage.objectUser"
+    else
+        local rule; rule="$(private_file ai-exporter-lifecycle)"
+        printf '{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 90, "matchesPrefix": ["%s/_runs/"]}}]}\n' \
+            "$(json_escape "$OUTPUT_PREFIX")" > "$rule"
+        mutate storage buckets update "gs://$OUTPUT_BUCKET" --lifecycle-file "$(gc_path "$rule")" > /dev/null
+    fi
     mutate_iam storage buckets add-iam-policy-binding "gs://$OUTPUT_BUCKET" --member "serviceAccount:$(job_sa)" \
-        --role roles/storage.objectAdmin || die "could not let the job write the bucket $OUTPUT_BUCKET"
+        --role "$job_role" "${condition[@]}" \
+        || die "could not let the job write to the bucket $OUTPUT_BUCKET: you need permission to change its IAM policy (Storage Admin on it)"
+    log_done "the job may write to gs://$OUTPUT_BUCKET/$OUTPUT_PREFIX/" "let the job write to gs://$OUTPUT_BUCKET/$OUTPUT_PREFIX/"
     if [ -n "$CLOUDPI_SA" ]; then
         mutate_iam storage buckets add-iam-policy-binding "gs://$OUTPUT_BUCKET" --member "serviceAccount:$CLOUDPI_SA" \
-            --role roles/storage.objectViewer || die "could not let CloudPi ($CLOUDPI_SA) read the bucket"
+            --role roles/storage.objectViewer "${condition[@]}" || die "could not let CloudPi ($CLOUDPI_SA) read the bucket"
         log_done "CloudPi ($CLOUDPI_SA) may read the FOCUS files" "let CloudPi ($CLOUDPI_SA) read the FOCUS files"
     fi
 }
@@ -464,7 +503,7 @@ save_state() {  # ids and names only, never a key
     $DRY_RUN && return 0
     (umask 077; printf '%s\n' "STACK=$STACK" "PROJECT=$PROJECT" "REGION=$REGION" "RELEASE=$RELEASE" "ORG_ID=$ORG_ID" \
         "PROVIDERS=$PROVIDERS" "OUTPUT_BUCKET=$OUTPUT_BUCKET" "OUTPUT_PREFIX=$OUTPUT_PREFIX" "SCHEDULE=$SCHEDULE" \
-        "BACKFILL=$BACKFILL" "REQUESTER_MODE=$REQUESTER_MODE" \
+        "BACKFILL=$BACKFILL" "REQUESTER_MODE=$REQUESTER_MODE" "BUCKET_KIND=$BUCKET_KIND" \
         "ALERT_POLICY=$POLICY" "ALERT_CHANNEL=$CHANNEL" "SECRET_anthropic=$SECRET_anthropic" "SECRET_openai=$SECRET_openai" > "$STATE_FILE")
 }
 state_get() { if [ -f "$STATE_FILE" ]; then sed -n "s/^$1=//p" "$STATE_FILE" | head -n 1; fi; }
@@ -475,6 +514,7 @@ load_state() {
     PROJECT="$saved"; REGION="$(state_get REGION)"; RELEASE="$(state_get RELEASE)"; ORG_ID="$(state_get ORG_ID)"
     PROVIDERS="$(state_get PROVIDERS)"; OUTPUT_BUCKET="$(state_get OUTPUT_BUCKET)"; OUTPUT_PREFIX="$(state_get OUTPUT_PREFIX)"
     SCHEDULE="$(state_get SCHEDULE)"; POLICY="$(state_get ALERT_POLICY)"; CHANNEL="$(state_get ALERT_CHANNEL)"
+    BUCKET_KIND="$(state_get BUCKET_KIND)"
     BACKFILL="$(state_get BACKFILL)"; REQUESTER_MODE="$(state_get REQUESTER_MODE)"
     resolve_secret_ids
 }
@@ -487,7 +527,7 @@ load_state() {
 # GW_SCOPE_<name>_<provider> for the overlap check, and GW_MAP=<one account-map entry> lines. The job's
 # AI_EXPORTER_CONFIG gets gateway_sources / gateway_account_map from them.
 GW_STATE="" GW_NEXT=""
-GW_NAME="" GW_TYPE="" GW_BUCKET="" GW_PREFIX="" GW_NO_PERSON=""
+GW_LOGS="" GW_NAME="" GW_TYPE="" GW_BUCKET="" GW_PREFIX="" GW_NO_PERSON=""
 ANT_WS="" ANT_KEYS="" ANT_ALL=false OAI_PROJ="" OAI_KEYS="" OAI_ALL=false
 MAP_SOURCE="" MAP_PROVIDER="" MAP_ACCOUNT="" MAP_MODEL="" MAP_API="" MAP_KEY_ALIAS=""
 GW_CONNECTIONS="" GW_AGENT_KEY="" GW_SLICE_KEYS=""
@@ -578,7 +618,7 @@ gw_config() {  # the config's gateway part (', "gateway_sources": [...], ...'), 
 
 gw_grant() {  # gw_grant <bucket>: the job may read that bucket's objects
     mutate_iam storage buckets add-iam-policy-binding "gs://$1" --member "serviceAccount:$(job_sa)" \
-        --role roles/storage.objectViewer \
+        --role roles/storage.objectViewer --condition=None \
         || die "could not let the job read the bucket $1: you need permission to change its IAM policy (Storage Admin on it)"
     log_done "the job may read gs://$1 (Storage Object Viewer)" "let the job read gs://$1 (Storage Object Viewer)"
 }
@@ -590,7 +630,7 @@ gw_undo_grant() {  # the settings were not changed: remove the read access just 
 
 gw_revoke() {  # gw_revoke <bucket>: remove that read access again
     mutate storage buckets remove-iam-policy-binding "gs://$1" --member "serviceAccount:$(job_sa)" \
-        --role roles/storage.objectViewer > /dev/null \
+        --role roles/storage.objectViewer --condition=None > /dev/null \
         || log_warn "could not remove the job's read access to gs://$1: remove its Storage Object Viewer binding in the console"
 }
 
@@ -617,30 +657,60 @@ gw_commit() {  # gw_commit <new state file> <what was done> <what a dry run woul
 
 gw_finish() {
     if $DRY_RUN; then log_dry_run_end; return 0; fi
-    log_info "the next run reads the gateway logs; see ./setup-ai-exporter-gcp.sh status afterwards (the run log's gateway section)"
+    log_info "the next run reads the gateway logs; see ./setup-ai-exporter-gcp.sh status --stack $STACK afterwards (the run log's gateway section)"
+}
+
+gw_only_name() {  # the name of the only source; empty when there are none or several
+    local names; names="$(gw_names "$GW_STATE")"
+    [ "$(grep -c . <<< "$names")" -ne 1 ] || echo "$names"
 }
 
 cmd_gateway_source() {  # add-gateway-source / set-gateway-source
     local mode="$1"
     load_state
-    [ -n "$GW_NAME" ] || usage_error "--name <name> is required"
+    if [ -n "$GW_LOGS" ]; then   # --logs gs://bucket/folder is --bucket and --prefix in one
+        [ -z "$GW_BUCKET$GW_PREFIX" ] || usage_error "give --logs, or --bucket and --prefix, not both"
+        [[ "$GW_LOGS" =~ ^gs://([^/]+)(/(.*[^/]))?/*$ ]] || usage_error "--logs must be gs://<bucket> or gs://<bucket>/<folder> (got '$GW_LOGS')"
+        GW_BUCKET="${BASH_REMATCH[1]}"; GW_PREFIX="${BASH_REMATCH[3]}"
+    fi
+    [ "$mode" = add ] || GW_NAME="${GW_NAME:-$(gw_only_name)}"
+    if [ -z "$GW_TYPE" ]; then
+        GW_TYPE="litellm"; [ -z "$GW_CONNECTIONS" ] || GW_TYPE="langfuse"
+        [ "$mode" = add ] || [ -z "$GW_NAME" ] \
+            || GW_TYPE="$(gw_get "$GW_STATE" "GW_SOURCE_$GW_NAME" | sed -n 's/^{"name":"[^"]*","type":"\([^"]*\)".*/\1/p')"
+    fi
+    if [ "$mode" = add ] && [ -z "$GW_NAME" ]; then
+        GW_NAME="${GW_TYPE//_/-}"
+        [ -z "$(gw_get "$GW_STATE" "GW_SOURCE_$GW_NAME")" ] \
+            || die "there is a gateway source $GW_NAME already: use set-gateway-source to change it, or --name <another name> to add a second one"
+    fi
+    [ -n "$GW_NAME" ] || usage_error "--name <name> is required: there is no source yet, or more than one (see list-gateway-sources)"
     check_value --name "$GW_NAME" '^[a-z0-9][a-z0-9-]{0,39}$' "lower-case letters, digits and '-', at most 40 characters"
     [[ "$GW_TYPE" =~ ^(litellm|langfuse|cloudpi_record)$ ]] || usage_error "--type must be litellm, langfuse or cloudpi_record (got '$GW_TYPE')"
     local lf_json=""
     if [ "$GW_TYPE" = langfuse ]; then
-        [ -n "$GW_PREFIX" ] || usage_error "--prefix <export prefix>/<Langfuse project id> is required for --type langfuse"
+        [ -n "$GW_PREFIX" ] || usage_error "the export's folder is required for --type langfuse (--logs gs://<bucket>/<export prefix>/<Langfuse project id>, or --prefix)"
         lf_json="$(gw_langfuse_json)" || exit $?
     else
         [ -z "$GW_CONNECTIONS$GW_AGENT_KEY$GW_SLICE_KEYS" ] || usage_error "--connection, --agent-key and --slice-keys are for --type langfuse only"
     fi
-    [ -n "$GW_BUCKET" ] || usage_error "--bucket <the bucket the gateway logs to: LiteLLM's GCS_BUCKET_NAME> is required"
+    [ -n "$GW_BUCKET" ] || usage_error "--logs gs://<bucket>[/<folder>] is required: where the gateway writes its logs (LiteLLM's GCS_BUCKET_NAME)"
     check_value --bucket "$GW_BUCKET" '^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$' "a GCS bucket name (without gs:// or a folder: pass the folder as --prefix)"
     [ -z "$GW_PREFIX" ] || check_value --prefix "$GW_PREFIX" '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$' "a folder like gateway-logs (no leading or trailing /)"
     [ -z "$GW_NO_PERSON" ] || check_value --no-person-ids "$GW_NO_PERSON" "$GW_ID_LIST" "a comma-separated list of ids"
     local ant oai
     ant="$(gw_scope_rule anthropic "$ANT_WS" "$ANT_KEYS" "$ANT_ALL")" || exit $?
     oai="$(gw_scope_rule openai "$OAI_PROJ" "$OAI_KEYS" "$OAI_ALL")" || exit $?
-    [ -n "$ant$oai" ] || usage_error "a scope is required: which bill lines this gateway may split (--openai-projects, --anthropic-workspaces, --*-keys or --*-all)"
+    if [ -z "$ant$oai" ] && [ "$mode" = set ]; then   # no scope given: keep the one it has, never widen it silently
+        ant="$(gw_get "$GW_STATE" "GW_SCOPE_${GW_NAME}_anthropic")"; oai="$(gw_get "$GW_STATE" "GW_SCOPE_${GW_NAME}_openai")"
+    elif [ -z "$ant$oai" ]; then                       # every bill line of the providers the logs can name
+        ant="all"; oai="all"
+        if [ "$GW_TYPE" = langfuse ]; then
+            [[ ",$GW_CONNECTIONS," == *"=anthropic,"* ]] || ant=""
+            [[ ",$GW_CONNECTIONS," == *"=openai,"* ]] || oai=""
+        fi
+        log_info "these logs split every bill line of:${oai:+ OpenAI}${ant:+ Anthropic}"
+    fi
     local exists; exists="$(gw_get "$GW_STATE" "GW_SOURCE_$GW_NAME")"
     [ "$mode" = add ] && [ -n "$exists" ] && die "a gateway source $GW_NAME already exists: use set-gateway-source to change it"
     [ "$mode" = set ] && [ -z "$exists" ] && die "there is no gateway source $GW_NAME: use add-gateway-source"
@@ -654,6 +724,8 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
     gw_prepare
     query storage buckets describe "gs://$GW_BUCKET" --format='value(name)' > /dev/null 2>&1 \
         || die "the bucket $GW_BUCKET was not found, or $ACCOUNT may not see it"
+    [ -n "$(first_file "$GW_BUCKET" "${GW_PREFIX:+$GW_PREFIX/}")" ] \
+        || log_warn "no log files seen at gs://$GW_BUCKET/${GW_PREFIX:+$GW_PREFIX/} (or you may not list that bucket): check the bucket and folder"
     local old_bucket new name other p
     old_bucket="$(gw_get "$GW_STATE" "GW_BUCKET_$GW_NAME")"
     new="$(private_file ai-exporter-state)"; [ ! -f "$GW_STATE" ] || cat "$GW_STATE" > "$new"
@@ -678,7 +750,7 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
             local mine; [ "$p" = anthropic ] && mine="$ant" || mine="$oai"
             other="$(gw_get "$new" "GW_SCOPE_${name}_$p")"
             [ -z "$mine" ] || [ -z "$other" ] || ! gw_overlaps "$mine" "$other" \
-                || die "the $p scope of $GW_NAME would overlap the gateway source $name: a bill line may be split by one gateway only (two sources of one provider also need the same kind of scope: workspaces / projects, or API keys)"
+                || die "the $p scope of $GW_NAME would overlap the gateway source $name: a bill line may be split by one gateway only (two sources of one provider also need the same kind of scope: workspaces / projects, or API keys). With two gateways, give each its own scope: --openai-projects / --anthropic-workspaces"
         done
     done
     local scope="" json
@@ -704,6 +776,7 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
 
 cmd_remove_gateway_source() {
     load_state
+    GW_NAME="${GW_NAME:-$(gw_only_name)}"
     [ -n "$GW_NAME" ] || usage_error "--name <name> is required"
     [ -n "$(gw_get "$GW_STATE" "GW_SOURCE_$GW_NAME")" ] || die "there is no gateway source $GW_NAME (see list-gateway-sources)"
     gw_prepare
@@ -772,9 +845,8 @@ gw_revoke_all() {  # uninstall: remove the job's read access to every log bucket
 # -- commands --------------------------------------------------------------------------------------------------------
 cmd_install() {
     [ -n "$RELEASE" ] || usage_error "--release <tag> is required"
-    [ -n "$ORG_ID" ] || usage_error "--org-id <id> is required"
     [ -n "$REGION" ] || usage_error "--region <region> is required, for example us-central1"
-    check_value --org-id "$ORG_ID" '^[A-Za-z0-9_-]+$' "letters, digits, '_' or '-'"
+    [ -z "$ORG_ID" ] || check_value --org-id "$ORG_ID" '^[A-Za-z0-9_-]+$' "letters, digits, '_' or '-'"
     check_value --region "$REGION" '^[a-z]+-[a-z]+[0-9]+$' "a Cloud Run region, for example us-central1"
     [[ "$PROVIDERS" =~ ^(anthropic|openai)(,(anthropic|openai))?$ ]] || usage_error "--providers must be anthropic, openai or anthropic,openai (got '$PROVIDERS')"
     check_value --backfill-months "$BACKFILL" '^([0-9]|[1-9][0-9]|1[01][0-9]|120)$' "a whole number from 0 to 120"
@@ -784,16 +856,16 @@ cmd_install() {
     [ -z "$CLOUDPI_SA" ] || check_value --cloudpi-service-account "$CLOUDPI_SA" '^[a-z][a-z0-9-]{4,29}@[a-z0-9.-]+\.iam\.gserviceaccount\.com$' "a service account e-mail"
     [ -z "$ALARM_EMAIL" ] || check_value --alarm-email "$ALARM_EMAIL" '^[^@[:space:]"]+@[^@[:space:]"]+\.[^@[:space:]"]+$' "an e-mail address"
     need_tool curl
-    if provider_on anthropic; then ANTHROPIC_KEY="$(read_key anthropic)"; fi
-    if provider_on openai; then OPENAI_KEY="$(read_key openai)"; fi
     WORKDIR="$(mktemp -d)"
     check_gcloud
-    OUTPUT_BUCKET="${OUTPUT_BUCKET:-$STACK-focus-$PROJECT}"
-    check_value --output-bucket "$OUTPUT_BUCKET" '^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$' "a bucket name (3-63 characters); pass a shorter --output-bucket"
     if [ -f "$STATE_FILE" ]; then
         [ "$(state_get PROJECT)" = "$PROJECT" ] || die "the stack $STACK is already installed in project $(state_get PROJECT): use --stack <another name> for a second install"
         POLICY="$(state_get ALERT_POLICY)"; CHANNEL="$(state_get ALERT_CHANNEL)"
     fi
+    choose_bucket
+    # Ask for the keys now, so a missing key stops the install before anything is created.
+    if provider_on anthropic; then ANTHROPIC_KEY="$(read_key anthropic)"; fi
+    if provider_on openai; then OPENAI_KEY="$(read_key openai)"; fi
     resolve_secret_ids
     fetch_release "$RELEASE"
     log_step "enabling the APIs the exporter needs"
@@ -820,6 +892,7 @@ cmd_install() {
     save_state
     if $DRY_RUN; then log_dry_run_end; return 0; fi
     log_info "installed. Files go to gs://$OUTPUT_BUCKET/$OUTPUT_PREFIX/ every day at \"$SCHEDULE\" UTC."
+    log_info "for CloudPi's onboarding screen: bucket $OUTPUT_BUCKET, folder $OUTPUT_PREFIX/org=$ORG_ID${CLOUDPI_SA:+, read by $CLOUDPI_SA}"
     log_info "start a run now with: ./setup-ai-exporter-gcp.sh run-now --stack $STACK"
 }
 
@@ -887,6 +960,12 @@ cmd_uninstall() {
     need_tool gcloud
     WORKDIR="$(mktemp -d)"
     local what="the exporter stack $STACK in project $PROJECT" answer p
+    # Only a bucket an older release created for this stack may ever be deleted: its label says so.
+    if $DELETE_DATA; then
+        local owner; owner="$(query storage buckets describe "gs://$OUTPUT_BUCKET" --format='value(labels.managed-by)' 2>/dev/null || true)"
+        { [ "$BUCKET_KIND" != existing ] && [ "$owner" = "$STACK" ]; } \
+            || die "the bucket $OUTPUT_BUCKET is your own (or not labelled as this install's), so this script will not delete it: nothing was deleted. Uninstall without --delete-data, then delete the folder $OUTPUT_PREFIX/ in it yourself if you no longer need it"
+    fi
     $DELETE_DATA && what="$what AND the bucket $OUTPUT_BUCKET with every FOCUS file (this cannot be undone)"
     if ! $ASSUME_YES; then
         [ -t 0 ] || die "uninstall deletes $what: confirm by running it in a terminal, or add --yes"
@@ -919,9 +998,10 @@ cmd_uninstall() {
     if $DELETE_DATA; then
         mutate storage rm --recursive "gs://$OUTPUT_BUCKET" > /dev/null || die "could not delete the bucket $OUTPUT_BUCKET"
     else
+        local job_role="roles/storage.objectAdmin"; [ "$BUCKET_KIND" != existing ] || job_role="roles/storage.objectUser"
         mutate storage buckets remove-iam-policy-binding "gs://$OUTPUT_BUCKET" --member "serviceAccount:$(job_sa)" \
-            --role roles/storage.objectAdmin > /dev/null 2>&1 || true
-        log_info "the bucket $OUTPUT_BUCKET and its FOCUS files are kept, readable as before by CloudPi (delete them with --delete-data)"
+            --role "$job_role" --all > /dev/null 2>&1 || log_warn "could not remove the job's access to gs://$OUTPUT_BUCKET: remove its binding in the console"
+        log_info "the bucket $OUTPUT_BUCKET and its FOCUS files are kept, readable as before by CloudPi"
     fi
     mutate iam service-accounts delete "$(job_sa)" > /dev/null 2>&1 || true
     mutate iam service-accounts delete "$(scheduler_sa)" > /dev/null 2>&1 || true
@@ -955,9 +1035,10 @@ main() {
             --schedule) need_value "$@"; SCHEDULE="$2"; shift 2 ;;
             --alarm-email) need_value "$@"; ALARM_EMAIL="$2"; shift 2 ;;
             --output-bucket) need_value "$@"; OUTPUT_BUCKET="$2"; shift 2 ;;
-            --output-prefix) need_value "$@"; OUTPUT_PREFIX="$2"; shift 2 ;;
+            --output-prefix) need_value "$@"; OUTPUT_PREFIX="$2"; PREFIX_GIVEN=1; shift 2 ;;
             --cloudpi-service-account) need_value "$@"; CLOUDPI_SA="$2"; shift 2 ;;
             --expect-sha256) need_value "$@"; EXPECT_SHA="$2"; shift 2 ;;
+            --logs) need_value "$@"; GW_LOGS="$2"; shift 2 ;;
             --name) need_value "$@"; GW_NAME="$2"; shift 2 ;;
             --type) need_value "$@"; GW_TYPE="$2"; shift 2 ;;
             --bucket) need_value "$@"; GW_BUCKET="$2"; shift 2 ;;

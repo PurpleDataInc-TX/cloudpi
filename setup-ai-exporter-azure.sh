@@ -3,17 +3,18 @@
 # CloudPi - AI billing exporter setup, Azure edition
 # =============================================================================
 # Installs the AI billing exporter in YOUR Azure subscription: one Azure Function (Flex Consumption) that collects
-# Anthropic (Claude) and OpenAI cost and usage every day, converts it to FOCUS 1.5 and writes it to a new private
-# storage account. The same exporter and the same commands as setup-ai-exporter.sh on AWS. See AI-BILLING-EXPORTER.md.
+# Anthropic (Claude) and OpenAI cost and usage every day, converts it to FOCUS 1.5 and writes it to a storage
+# account you already have. The same exporter and the same commands as setup-ai-exporter.sh on AWS. See AI-BILLING-EXPORTER.md.
 #
-#   ./setup-ai-exporter-azure.sh install --release ai-exporter-0.4.0 --org-id 44 --location eastus
+#   ./setup-ai-exporter-azure.sh install --release ai-exporter-0.5.0 --location eastus \
+#       --container https://acmebilling.blob.core.windows.net/billing
 #   ./setup-ai-exporter-azure.sh upgrade ai-exporter-0.4.1
 #   ./setup-ai-exporter-azure.sh set-key openai        # store a new admin key (key rotation)
 #   ./setup-ai-exporter-azure.sh run-now               # start today's run now
 #   ./setup-ai-exporter-azure.sh status
 #   ./setup-ai-exporter-azure.sh uninstall [--delete-data]
-#   ./setup-ai-exporter-azure.sh add-gateway-source --name litellm --type litellm --storage-account acmellmlogs \
-#       --container litellm-logs --openai-all          # cost per team / user from LiteLLM's logs
+#   ./setup-ai-exporter-azure.sh add-gateway-source \
+#       --logs https://acmellmlogs.blob.core.windows.net/litellm-logs     # cost per team / user from LiteLLM's logs
 #
 # Everything is one Azure deployment stack (--stack) in one resource group: the template from the release
 # (ai-exporter-azure-template.json) creates the storage, Key Vault, function app, identity, roles and alert. The release
@@ -38,7 +39,9 @@ RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC
 DRY_RUN=false ASSUME_YES=false DELETE_DATA=false
 STACK="cloudpi-ai-exporter" RESOURCE_GROUP="" LOCATION="" SUBSCRIPTION="" RELEASE="" ORG_ID=""
 PROVIDERS="anthropic,openai" BACKFILL=2 REQUESTER_MODE="full" SCHEDULE="0 0 6 * * *" ALARM_EMAIL=""
-OUTPUT_ACCOUNT="" OUTPUT_CONTAINER="ai-focus" OUTPUT_PREFIX="ai-billing" CLOUDPI_PRINCIPAL="" POSITIONAL=""
+OUTPUT_ACCOUNT="" OUTPUT_CONTAINER="" OUTPUT_PREFIX="ai-billing" PREFIX_GIVEN="" CLOUDPI_PRINCIPAL="" POSITIONAL=""
+# your own storage account for the FOCUS files (empty: an older release's stack, which made one of its own)
+EXISTING_ACCOUNT="" EXISTING_URL="" OUTPUT_CONTAINER_ID=""
 EXPECT_SHA="" EXPECT_TEMPLATE_SHA="" ZIP_PATH="" TEMPLATE_PATH="" ZIP_SHA="" WORKDIR=""
 ANTHROPIC_KEY="" OPENAI_KEY=""
 trap '[ -z "$WORKDIR" ] || rm -rf "$WORKDIR"' EXIT
@@ -57,7 +60,8 @@ usage_error() { log_error "$1"; echo "Run ./setup-ai-exporter-azure.sh --help fo
 
 # Every az call names the subscription (never the CLI's changing default). Reads change nothing and always run;
 # anything that changes Azure goes through `mutate`, which a dry run only prints.
-az_sub() { az "$@" --subscription "$SUBSCRIPTION"; }
+# (MSYS_NO_PATHCONV: Git Bash on Windows would turn a resource id, /subscriptions/..., into a Windows path)
+az_sub() { MSYS_NO_PATHCONV=1 az "$@" --subscription "$SUBSCRIPTION"; }
 query() { az_sub "$@"; }
 mutate() {
     if $DRY_RUN; then echo "  (dry run) az $* --subscription $SUBSCRIPTION"; return 0; fi
@@ -69,31 +73,34 @@ usage() {
 Usage: ./setup-ai-exporter-azure.sh <command> [options]
 
 Commands
-  install            deploy the exporter (storage, Key Vault, function app, daily timer, alert) and store the admin keys
+  install            deploy the exporter (Key Vault, function app, daily timer, alert); writes to your own storage account
   upgrade <tag>      move the function to another release; settings and keys stay as they are
   set-key <provider> store a new admin key for anthropic or openai (key rotation)
   run-now            start a run now instead of waiting for the daily timer
   status             the stack's status and the newest run logs
-  uninstall          delete everything; the storage account with the FOCUS files is kept unless --delete-data
+  uninstall          delete everything; your storage account and its FOCUS files are kept
 
 Gateway sources (split each bill line per team / user by LLM-gateway logs; see AI-BILLING-EXPORTER.md)
-  add-gateway-source     read a gateway's logs: --name <name> --type litellm|langfuse|cloudpi_record
-                         --storage-account <account> --container <container> (LiteLLM's AZURE_STORAGE_ACCOUNT_NAME
-                         and AZURE_STORAGE_FILE_SYSTEM) and a scope: which bill lines it may split, one per provider:
-                           --openai-projects <ids> | --openai-keys <ids> | --openai-all
-                           --anthropic-workspaces <ids> | --anthropic-keys <ids> | --anthropic-all
-                         optional: --prefix <folder> (only that folder is read), --no-person-ids <ids>,
-                         --log-subscription <id> (the log account is in another subscription)
+  add-gateway-source     read a gateway's logs: --logs https://<account>.blob.core.windows.net/<container>[/<folder>]
+                         (LiteLLM's AZURE_STORAGE_ACCOUNT_NAME and AZURE_STORAGE_FILE_SYSTEM)
+                         It is a LiteLLM source that splits every OpenAI and Anthropic bill line. Only if you need it:
+                           --name <name>   for a second gateway (default: the type)
+                           --type litellm|langfuse|cloudpi_record
+                           a narrower scope, one per provider (needed with two gateways):
+                             --openai-projects <ids> | --openai-keys <ids> | --openai-all
+                             --anthropic-workspaces <ids> | --anthropic-keys <ids> | --anthropic-all
+                         optional: --no-person-ids <ids>, --log-subscription <id> (the log account is in another
+                         subscription)
                          The function gets Storage Blob Data Reader on that container only: you need Owner or User
                          Access Administrator on the log storage account.
-                         --type langfuse (a Langfuse AI Gateway's Blob Storage export, JSONL): --prefix is the
+                         --type langfuse (a Langfuse AI Gateway's Blob Storage export, JSONL): the folder is the
                          export's prefix and project id (<prefix>/<project id>), and every LLM connection that bills
                          directly to OpenAI or Anthropic:
                            --connection <connection name>=openai|anthropic   (repeat it for each connection)
                          optional: --agent-key <key metadata field naming the agent> (default agent),
                          --slice-keys <key metadata fields to keep, comma-separated> (default all)
-  set-gateway-source     the same options: replace a source's settings
-  remove-gateway-source  --name <name>: stop reading it and remove its read access
+  set-gateway-source     the same options: replace a source's settings (its scope stays unless you give one)
+  remove-gateway-source  [--name <name>]: stop reading it and remove its read access
   add-account-map        --source <name> --provider anthropic|openai --account <workspace or project id>
                          and --model-id / --api-base / --key-alias (LiteLLM) or --connection <name> (Langfuse):
                          which gateway calls belong to which account
@@ -102,7 +109,11 @@ Gateway sources (split each bill line per team / user by LLM-gateway logs; see A
 
 Install options
   --release <tag>              REQUIRED. GitHub Release of cloudpi to install, for example ai-exporter-0.4.0
-  --org-id <id>                REQUIRED. Your CloudPi organization id
+  --container <url>            your existing storage container for the FOCUS files, in this subscription, for example
+                               https://acmebilling.blob.core.windows.net/billing (asked for if left out; or
+                               --storage-account <name> --container <name>). The script never creates that account or
+                               container, changes its settings or deletes it; it only gives the function access to
+                               the container, so you need Owner or User Access Administrator on it
   --location <region>          REQUIRED for a new resource group. Azure region, for example eastus; it must offer
                                Flex Consumption (az functionapp list-flexconsumption-locations)
   --resource-group <name>      resource group to install into (default: the stack name); created if missing
@@ -113,8 +124,6 @@ Install options
   --requester-mode <mode>      full (user ids, names, e-mails; default; CloudPi needs it) or hashed
   --schedule <expression>      daily timer, NCRONTAB with seconds, UTC (default "0 0 6 * * *")
   --alarm-email <address>      e-mail told when a run fails
-  --output-account <name>      storage account for the FOCUS files (default aifocus<unique>)
-  --output-container <name>    container for the FOCUS files (default ai-focus)
   --output-prefix <prefix>     folder in that container (default ai-billing)
   --cloudpi-principal-id <id>  object id of the service principal CloudPi reads the files with (read-only access)
   --expect-sha256 <sha256>     install/upgrade only a function package with this SHA-256 (from CloudPi)
@@ -124,7 +133,7 @@ Install options
 General options
   --dry-run                    print what would change, change nothing
   --yes                        do not ask (uninstall)
-  --delete-data                uninstall: also delete the storage account and every FOCUS file in it
+  --delete-data                uninstall: also delete the storage account, only if an older release created it
   -h, --help
 
 Admin keys: the script asks for them with a hidden prompt. Without a terminal, set ANTHROPIC_ADMIN_KEY and/or
@@ -254,6 +263,10 @@ write_params() {  # write_params <file> [uninstalling]: the template's parameter
         printf '  "outputAccountName": {"value": "%s"},\n' "$OUTPUT_ACCOUNT"
         printf '  "outputContainer": {"value": "%s"},\n' "$OUTPUT_CONTAINER"
         printf '  "outputPrefix": {"value": "%s"},\n' "$(json_escape "$OUTPUT_PREFIX")"
+        if template_has_existing_account; then
+            printf '  "existingOutputAccount": {"value": "%s"},\n' "$EXISTING_ACCOUNT"
+            printf '  "existingOutputUrl": {"value": "%s"},\n' "$EXISTING_URL"
+        fi
         printf '  "deployerObjectId": {"value": "%s"},\n' "$DEPLOYER_ID"
         printf '  "deployerPrincipalType": {"value": "%s"},\n' "$DEPLOYER_TYPE"
         printf '  "cloudPiPrincipalId": {"value": "%s"},\n' "$CLOUDPI_PRINCIPAL"
@@ -268,7 +281,32 @@ write_params() {  # write_params <file> [uninstalling]: the template's parameter
     } > "$file"
 }
 
+template_has_existing_account() { grep -q '"existingOutputAccount"' "$TEMPLATE_PATH"; }
+require_existing_account_support() {
+    [ -z "$EXISTING_ACCOUNT" ] || template_has_existing_account \
+        || die "release $RELEASE is too old for this script: it can't write to a storage account of yours. Use ai-exporter-0.5.0 or newer"
+}
+
+stack_storage() {  # the storage the stack itself manages, other than the function's own (aihost...): an older install's account
+    # Fails when that cannot be read: "could not look" must never pass for "there is none". Asked with "list" first,
+    # because it tells a missing stack (empty) from an error.
+    local there ids
+    if ! there="$(query stack group list --resource-group "$RESOURCE_GROUP" --query "[?name=='$STACK'].name" --output tsv)"; then
+        if $DRY_RUN; then return 0; fi    # its resource group may not exist yet
+        return 1
+    fi
+    [ -n "$there" ] || return 0
+    ids="$(query stack group show --name "$STACK" --resource-group "$RESOURCE_GROUP" --query "resources[].id" --output tsv)" || return 1
+    tr -d '\r' <<< "$ids" | grep -i '/providers/Microsoft\.Storage/storageAccounts/' | grep -vi '/storageAccounts/aihost' || true
+}
+
 deploy_stack() {  # deploy_stack [uninstalling]: create or update the deployment stack from the release template
+    require_existing_account_support
+    # A deployment stack deletes what its template no longer has: never drop an account with FOCUS files that way.
+    if [ -n "$EXISTING_ACCOUNT" ]; then
+        local managed; managed="$(stack_storage)" || die "could not check which storage the stack $STACK manages, so nothing was deployed: try again"
+        [ -z "$managed" ] || die "the stack $STACK has a storage account of its own, which moving to $EXISTING_ACCOUNT would delete with its FOCUS files: use --stack <another name>. Nothing was deployed"
+    fi
     local params; params="$(private_file ai-exporter-params)"
     write_params "$params" "${1:-false}"
     if $DRY_RUN; then sed -n 's/^  "\([A-Za-z]*\)": {"value": \(.*\)},*$/  (dry run)   parameter \1=\2/p' "$params"; fi
@@ -278,6 +316,76 @@ deploy_stack() {  # deploy_stack [uninstalling]: create or update the deployment
         --action-on-unmanage deleteResources --deny-settings-mode none --yes --output none \
         || die "the stack deploy failed: see the deployment stack $STACK in the resource group $RESOURCE_GROUP in the Azure portal"
     if [ "${1:-false}" != "true" ] && ! $DRY_RUN; then (umask 077; cp "$params" "$PARAMS_STATE"); fi
+}
+
+# -- your storage account --------------------------------------------------------------------------------------------
+# The account and container are yours: the script never creates them, changes their settings or deletes them, and they
+# are not part of the deployment stack. It only adds and removes role assignments on that one container.
+BLOB_ACCOUNT="" BLOB_CONTAINER="" BLOB_FOLDER=""
+blob_location() {  # blob_location <flag> <url>: sets BLOB_ACCOUNT, BLOB_CONTAINER and BLOB_FOLDER
+    if [[ "$2" =~ ^https://([a-z0-9]{3,24})\.(blob|dfs)\.[a-z0-9.-]+/([^/?]+)(/([^?]*[^/?]))?/*$ ]]; then
+        BLOB_ACCOUNT="${BASH_REMATCH[1]}"; BLOB_CONTAINER="${BASH_REMATCH[3]}"; BLOB_FOLDER="${BASH_REMATCH[5]}"
+    elif [[ "$2" =~ ^abfss?://([^/@]+)@([a-z0-9]{3,24})\.[a-z0-9.-]+(/(.*[^/]))?/*$ ]]; then
+        BLOB_ACCOUNT="${BASH_REMATCH[2]}"; BLOB_CONTAINER="${BASH_REMATCH[1]}"; BLOB_FOLDER="${BASH_REMATCH[4]}"
+    else
+        usage_error "$1 must be https://<account>.blob.core.windows.net/<container> (got '${2%%\?*}')"
+    fi
+}
+
+choose_storage() {  # sets EXISTING_ACCOUNT (or OUTPUT_ACCOUNT), EXISTING_URL, OUTPUT_CONTAINER, OUTPUT_CONTAINER_ID and ORG_ID
+    local account="${OUTPUT_ACCOUNT:-$GW_ACCOUNT}" container="${OUTPUT_CONTAINER:-$GW_CONTAINER}" current
+    if [[ "$container" == *://* ]]; then
+        blob_location --container "$container"
+        [ -z "$account" ] || [ "$account" = "$BLOB_ACCOUNT" ] || usage_error "--storage-account and --container name different accounts"
+        [ -z "$BLOB_FOLDER" ] || usage_error "--container must be a container without a folder: pass the folder as --output-prefix"
+        account="$BLOB_ACCOUNT"; container="$BLOB_CONTAINER"
+    fi
+    current="$(stack_output outputAccountName)"
+    if [ -n "$current" ]; then       # this stack is installed: its account, container and folders stay as they are
+        local current_container; current_container="$(stack_output outputContainer)"
+        { [ -z "$account" ] || [ "$account" = "$current" ]; } && { [ -z "$container" ] || [ "$container" = "$current_container" ]; } \
+            || die "the stack $STACK already writes to $current/$current_container: leave out --container, or use --stack <another name> for a second install"
+        account="$current"; container="$current_container"
+        [ -n "$ORG_ID" ] || [ ! -f "$STATE_FILE" ] || ORG_ID="$(state_get ORG_ID)"
+        [ -n "$ORG_ID" ] || ORG_ID="$(query stack group show --name "$STACK" --resource-group "$RESOURCE_GROUP" --query parameters.orgId.value --output tsv 2>/dev/null || true)"
+        [ -n "$PREFIX_GIVEN" ] || OUTPUT_PREFIX="$(stack_output outputPrefix)"
+        [ -n "$ORG_ID" ] && [ -n "$container" ] && [ -n "$OUTPUT_PREFIX" ] || die "could not read the settings of the stack $STACK in $RESOURCE_GROUP"
+        if [ "$(stack_output outputAccountKind)" != existing ]; then   # an older release's stack: the account is its own
+            OUTPUT_ACCOUNT="$account"; OUTPUT_CONTAINER="$container"
+            return 0
+        fi
+    else
+        if [ -z "$container" ] || [ -z "$account" ]; then
+            [ -t 0 ] && [ -z "$container$account" ] || usage_error "--container https://<account>.blob.core.windows.net/<container> is required: your storage container for the billing files"
+            read -r -p "Storage container for the billing files, https://<account>.blob.core.windows.net/<container> (it must exist already): " container
+            blob_location --container "$container"
+            [ -z "$BLOB_FOLDER" ] || usage_error "give the container without a folder (pass the folder as --output-prefix)"
+            account="$BLOB_ACCOUNT"; container="$BLOB_CONTAINER"
+        fi
+        ORG_ID="${ORG_ID:-$SUBSCRIPTION}"
+    fi
+    check_value --storage-account "$account" '^[a-z0-9]{3,24}$' "a storage account name (3-24 lowercase letters and digits)"
+    check_value --container "$container" '^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])$' "a container name (lowercase letters, digits, '-')"
+    local info id="" url="" hns="" firewall="" group
+    info="$(query storage account show --name "$account" --query "[[id,primaryEndpoints.blob,to_string(isHnsEnabled),to_string(networkRuleSet.defaultAction)]]" --output tsv 2>/dev/null | tr -d '\r')" || info=""
+    IFS=$'\t' read -r id url hns firewall <<< "$info"
+    [[ "$id" =~ ^/subscriptions/[^/]+/resourceGroups/([^/]+)/providers/Microsoft\.Storage/storageAccounts/[a-z0-9]+$ && "$url" == https://* ]] \
+        || die "cannot use the storage account $account: it must exist already in subscription $SUBSCRIPTION, and you must be allowed to see it. Nothing was deployed"
+    group="${BASH_REMATCH[1]}"
+    query storage container-rm show --storage-account "$account" --resource-group "$group" --name "$container" --output none > /dev/null 2>&1 \
+        || die "the storage account $account has no container $container (or you may not see it): it must exist already. Nothing was deployed"
+    [ "$hns" = true ] || log_warn "the storage account $account is not Data Lake Gen2 (its hierarchical namespace is off): CloudPi reads the files as abfss://, which may need it. Best use an account that has it on"
+    [ "$firewall" != Deny ] || log_warn "the storage account $account has its firewall on: the function can write to it only if the firewall lets it in"
+    EXISTING_ACCOUNT="$account"; EXISTING_URL="$url"; OUTPUT_ACCOUNT=""; OUTPUT_CONTAINER="$container"
+    OUTPUT_CONTAINER_ID="$id/blobServices/default/containers/$container"
+}
+
+BLOB_CONTRIBUTOR_ROLE="ba92f5b4-2d11-453d-a403-e96b0029c9fe"   # Storage Blob Data Contributor (built-in role id)
+grant_output() {  # grant_output <object id> <principal type> <role id> <who may do what>: on your container only
+    mutate role assignment create --assignee-object-id "$1" --assignee-principal-type "$2" --role "$3" \
+        --scope "$OUTPUT_CONTAINER_ID" --output none \
+        || die "could not let $4 the container $EXISTING_ACCOUNT/$OUTPUT_CONTAINER: you need Owner or User Access Administrator on that storage account"
+    log_done "access given on the container $EXISTING_ACCOUNT/$OUTPUT_CONTAINER: $4" "let $4 the container $EXISTING_ACCOUNT/$OUTPUT_CONTAINER"
 }
 
 ensure_resource_group() {
@@ -352,7 +460,8 @@ store_key() {  # store_key <provider> <key>: through a private temporary file, n
 save_state() {  # ids and names only, never a key
     $DRY_RUN && return 0
     (umask 077; printf '%s\n' "STACK=$STACK" "RESOURCE_GROUP=$RESOURCE_GROUP" "LOCATION=$LOCATION" \
-        "SUBSCRIPTION=$SUBSCRIPTION" "RELEASE=$RELEASE" "ORG_ID=$ORG_ID" "PROVIDERS=$PROVIDERS" > "$STATE_FILE")
+        "SUBSCRIPTION=$SUBSCRIPTION" "RELEASE=$RELEASE" "ORG_ID=$ORG_ID" "PROVIDERS=$PROVIDERS" \
+        "OUTPUT_CONTAINER_ID=$OUTPUT_CONTAINER_ID" > "$STATE_FILE")
 }
 state_get() { sed -n "s/^$1=//p" "$STATE_FILE" | head -n 1; }
 param_get() { sed -n "s/^  \"$1\": {\"value\": \"\{0,1\}\([^\"]*\)\"\{0,1\}}.*/\1/p" "$PARAMS_STATE" | head -n 1; }
@@ -364,6 +473,7 @@ load_state() {
     fi
     STACK="$(state_get STACK)"; RESOURCE_GROUP="$(state_get RESOURCE_GROUP)"; LOCATION="$(state_get LOCATION)"
     SUBSCRIPTION="$saved_sub"; RELEASE="$(state_get RELEASE)"; ORG_ID="$(state_get ORG_ID)"; PROVIDERS="$(state_get PROVIDERS)"
+    OUTPUT_CONTAINER_ID="$(state_get OUTPUT_CONTAINER_ID)"
 }
 load_params() {  # the install's own settings, so an upgrade or uninstall redeploys exactly them
     [ -f "$PARAMS_STATE" ] || die "the settings of stack $STACK are missing ($PARAMS_STATE): run install again with the same options"
@@ -371,6 +481,7 @@ load_params() {  # the install's own settings, so an upgrade or uninstall redepl
     OUTPUT_ACCOUNT="$(param_get outputAccountName)"; OUTPUT_CONTAINER="$(param_get outputContainer)"
     OUTPUT_PREFIX="$(param_get outputPrefix)"; CLOUDPI_PRINCIPAL="$(param_get cloudPiPrincipalId)"
     ALARM_EMAIL="$(param_get alarmEmail)"
+    EXISTING_ACCOUNT="$(param_get existingOutputAccount)"; EXISTING_URL="$(param_get existingOutputUrl)"
 }
 
 # -- gateway sources (spec 147 Task 26a) -----------------------------------------------------------------------------
@@ -381,7 +492,7 @@ load_params() {  # the install's own settings, so an upgrade or uninstall redepl
 # GW_CONTAINER_<name> (the container's resource id, for the role), GW_SCOPE_<name>_<provider> for the overlap check,
 # and GW_MAP=<one account-map entry> lines. The template's gatewaySources / gatewayAccountMap are made from them.
 GW_STATE="" GW_NEXT=""
-GW_NAME="" GW_TYPE="" GW_ACCOUNT="" GW_CONTAINER="" GW_PREFIX="" GW_NO_PERSON="" GW_LOG_SUB=""
+GW_LOGS="" GW_NAME="" GW_TYPE="" GW_ACCOUNT="" GW_CONTAINER="" GW_PREFIX="" GW_NO_PERSON="" GW_LOG_SUB=""
 ANT_WS="" ANT_KEYS="" ANT_ALL=false OAI_PROJ="" OAI_KEYS="" OAI_ALL=false
 MAP_SOURCE="" MAP_PROVIDER="" MAP_ACCOUNT="" MAP_MODEL="" MAP_API="" MAP_KEY_ALIAS=""
 GW_CONNECTIONS="" GW_AGENT_KEY="" GW_SLICE_KEYS=""
@@ -480,6 +591,9 @@ gw_container_id() {  # gw_container_id <account> <container>: the container's re
     id="$(az storage account show --name "$1" --subscription "$GW_LOG_SUB" --query id --output tsv 2>/dev/null)" || id=""
     [[ "$id" =~ ^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Storage/storageAccounts/[a-z0-9]+$ ]] \
         || die "the storage account $1 was not found in subscription $GW_LOG_SUB (pass --log-subscription <id> when it is in another subscription)"
+    local group="${id#*/resourceGroups/}"
+    az storage container-rm show --storage-account "$1" --resource-group "${group%%/*}" --name "$2" --subscription "$GW_LOG_SUB" --output none > /dev/null 2>&1 \
+        || die "the storage account $1 has no container $2 (or you may not see it)"
     echo "$id/blobServices/default/containers/$2"
 }
 
@@ -515,7 +629,7 @@ gw_prepare() {  # gateway commands: the install, its settings and its release te
     # the install's own deployer keeps its access (a stack redeploy sets the deployer's role assignments)
     DEPLOYER_ID="$(param_get deployerObjectId)"; DEPLOYER_TYPE="$(param_get deployerPrincipalType)"
     fetch_release "$RELEASE"
-    template_has_gateway || die "the installed release $RELEASE has no gateway support: upgrade it first (./setup-ai-exporter-azure.sh upgrade <a release with gateway sources>)"
+    template_has_gateway || die "the installed release $RELEASE has no gateway support: upgrade it first (./setup-ai-exporter-azure.sh upgrade <a release with gateway sources> --stack $STACK)"
 }
 
 gw_commit() {  # gw_commit <new state file> <what was done> <what a dry run would do>: redeploy the settings, save them
@@ -528,23 +642,44 @@ gw_commit() {  # gw_commit <new state file> <what was done> <what a dry run woul
 
 gw_finish() {
     if $DRY_RUN; then log_dry_run_end; return 0; fi
-    log_info "the next run reads the gateway logs; see ./setup-ai-exporter-azure.sh status afterwards (the run log's gateway section)"
+    log_info "the next run reads the gateway logs; see ./setup-ai-exporter-azure.sh status --stack $STACK afterwards (the run log's gateway section)"
+}
+
+gw_only_name() {  # the name of the only source; empty when there are none or several
+    local names; names="$(gw_names "$GW_STATE")"
+    [ "$(grep -c . <<< "$names")" -ne 1 ] || echo "$names"
 }
 
 cmd_gateway_source() {  # add-gateway-source / set-gateway-source
     local mode="$1"
     load_state
-    [ -n "$GW_NAME" ] || usage_error "--name <name> is required"
+    if [ -n "$GW_LOGS" ]; then   # --logs is --storage-account, --container and --prefix in one
+        [ -z "$GW_ACCOUNT$GW_CONTAINER$GW_PREFIX" ] || usage_error "give --logs, or --storage-account, --container and --prefix, not both"
+        blob_location --logs "$GW_LOGS"
+        GW_ACCOUNT="$BLOB_ACCOUNT"; GW_CONTAINER="$BLOB_CONTAINER"; GW_PREFIX="$BLOB_FOLDER"
+    fi
+    [ "$mode" = add ] || GW_NAME="${GW_NAME:-$(gw_only_name)}"
+    if [ -z "$GW_TYPE" ]; then
+        GW_TYPE="litellm"; [ -z "$GW_CONNECTIONS" ] || GW_TYPE="langfuse"
+        [ "$mode" = add ] || [ -z "$GW_NAME" ] \
+            || GW_TYPE="$(gw_get "$GW_STATE" "GW_SOURCE_$GW_NAME" | sed -n 's/^{"name":"[^"]*","type":"\([^"]*\)".*/\1/p')"
+    fi
+    if [ "$mode" = add ] && [ -z "$GW_NAME" ]; then
+        GW_NAME="${GW_TYPE//_/-}"
+        [ -z "$(gw_get "$GW_STATE" "GW_SOURCE_$GW_NAME")" ] \
+            || die "there is a gateway source $GW_NAME already: use set-gateway-source to change it, or --name <another name> to add a second one"
+    fi
+    [ -n "$GW_NAME" ] || usage_error "--name <name> is required: there is no source yet, or more than one (see list-gateway-sources)"
     check_value --name "$GW_NAME" '^[a-z0-9][a-z0-9-]{0,39}$' "lower-case letters, digits and '-', at most 40 characters"
     [[ "$GW_TYPE" =~ ^(litellm|langfuse|cloudpi_record)$ ]] || usage_error "--type must be litellm, langfuse or cloudpi_record (got '$GW_TYPE')"
     local lf_json=""
     if [ "$GW_TYPE" = langfuse ]; then
-        [ -n "$GW_PREFIX" ] || usage_error "--prefix <export prefix>/<Langfuse project id> is required for --type langfuse"
+        [ -n "$GW_PREFIX" ] || usage_error "the export's folder is required for --type langfuse (--logs https://<account>.blob.core.windows.net/<container>/<export prefix>/<Langfuse project id>, or --prefix)"
         lf_json="$(gw_langfuse_json)" || exit $?
     else
         [ -z "$GW_CONNECTIONS$GW_AGENT_KEY$GW_SLICE_KEYS" ] || usage_error "--connection, --agent-key and --slice-keys are for --type langfuse only"
     fi
-    [ -n "$GW_ACCOUNT" ] || usage_error "--storage-account <the storage account the gateway logs to> is required"
+    [ -n "$GW_ACCOUNT" ] || usage_error "--logs https://<account>.blob.core.windows.net/<container>[/<folder>] is required: where the gateway writes its logs"
     check_value --storage-account "$GW_ACCOUNT" '^[a-z0-9]{3,24}$' "a storage account name (3-24 lowercase letters and digits)"
     [ -n "$GW_CONTAINER" ] || usage_error "--container <the container the gateway logs to: LiteLLM's AZURE_STORAGE_FILE_SYSTEM> is required"
     check_value --container "$GW_CONTAINER" '^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])$' "a container name (lowercase letters, digits, '-')"
@@ -554,7 +689,16 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
     local ant oai
     ant="$(gw_scope_rule anthropic "$ANT_WS" "$ANT_KEYS" "$ANT_ALL")" || exit $?
     oai="$(gw_scope_rule openai "$OAI_PROJ" "$OAI_KEYS" "$OAI_ALL")" || exit $?
-    [ -n "$ant$oai" ] || usage_error "a scope is required: which bill lines this gateway may split (--openai-projects, --anthropic-workspaces, --*-keys or --*-all)"
+    if [ -z "$ant$oai" ] && [ "$mode" = set ]; then   # no scope given: keep the one it has, never widen it silently
+        ant="$(gw_get "$GW_STATE" "GW_SCOPE_${GW_NAME}_anthropic")"; oai="$(gw_get "$GW_STATE" "GW_SCOPE_${GW_NAME}_openai")"
+    elif [ -z "$ant$oai" ]; then                       # every bill line of the providers the logs can name
+        ant="all"; oai="all"
+        if [ "$GW_TYPE" = langfuse ]; then
+            [[ ",$GW_CONNECTIONS," == *"=anthropic,"* ]] || ant=""
+            [[ ",$GW_CONNECTIONS," == *"=openai,"* ]] || oai=""
+        fi
+        log_info "these logs split every bill line of:${oai:+ OpenAI}${ant:+ Anthropic}"
+    fi
     local exists; exists="$(gw_get "$GW_STATE" "GW_SOURCE_$GW_NAME")"
     [ "$mode" = add ] && [ -n "$exists" ] && die "a gateway source $GW_NAME already exists: use set-gateway-source to change it"
     [ "$mode" = set ] && [ -z "$exists" ] && die "there is no gateway source $GW_NAME: use add-gateway-source"
@@ -569,6 +713,12 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
     GW_LOG_SUB="${GW_LOG_SUB:-$SUBSCRIPTION}"
     local container_id old_container new name other p
     container_id="$(gw_container_id "$GW_ACCOUNT" "$GW_CONTAINER")" || exit 1
+    # Are there any logs? Only asked of those who may list them (most may not: it needs a data role of their own).
+    local seen
+    if seen="$(az storage blob list --account-name "$GW_ACCOUNT" --container-name "$GW_CONTAINER" --prefix "${GW_PREFIX:+$GW_PREFIX/}" \
+            --num-results 1 --auth-mode login --subscription "$GW_LOG_SUB" --query "length(@)" --output tsv 2>/dev/null)" && [ "$seen" = 0 ]; then
+        log_warn "no log files seen in $GW_ACCOUNT/$GW_CONTAINER/${GW_PREFIX:+$GW_PREFIX/}: check the container and folder"
+    fi
     old_container="$(gw_get "$GW_STATE" "GW_CONTAINER_$GW_NAME")"
     new="$(private_file ai-exporter-state)"; [ ! -f "$GW_STATE" ] || cat "$GW_STATE" > "$new"
     gw_drop "$new" "$GW_NAME" keep-map   # changing a source keeps its account map; remove-gateway-source drops it
@@ -592,7 +742,7 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
             local mine; [ "$p" = anthropic ] && mine="$ant" || mine="$oai"
             other="$(gw_get "$new" "GW_SCOPE_${name}_$p")"
             [ -z "$mine" ] || [ -z "$other" ] || ! gw_overlaps "$mine" "$other" \
-                || die "the $p scope of $GW_NAME would overlap the gateway source $name: a bill line may be split by one gateway only (two sources of one provider also need the same kind of scope: workspaces / projects, or API keys)"
+                || die "the $p scope of $GW_NAME would overlap the gateway source $name: a bill line may be split by one gateway only (two sources of one provider also need the same kind of scope: workspaces / projects, or API keys). With two gateways, give each its own scope: --openai-projects / --anthropic-workspaces"
         done
     done
     local scope="" json
@@ -619,6 +769,7 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
 
 cmd_remove_gateway_source() {
     load_state
+    GW_NAME="${GW_NAME:-$(gw_only_name)}"
     [ -n "$GW_NAME" ] || usage_error "--name <name> is required"
     [ -n "$(gw_get "$GW_STATE" "GW_SOURCE_$GW_NAME")" ] || die "there is no gateway source $GW_NAME (see list-gateway-sources)"
     gw_prepare
@@ -691,15 +842,14 @@ gw_revoke_all() {  # uninstall: remove every log container read access while the
 # -- commands --------------------------------------------------------------------------------------------------------
 cmd_install() {
     [ -n "$RELEASE" ] || usage_error "--release <tag> is required"
-    [ -n "$ORG_ID" ] || usage_error "--org-id <id> is required"
-    check_value --org-id "$ORG_ID" '^[A-Za-z0-9_-]+$' "letters, digits, '_' or '-'"
+    [ -z "$ORG_ID" ] || check_value --org-id "$ORG_ID" '^[A-Za-z0-9_-]+$' "letters, digits, '_' or '-'"
     [[ "$PROVIDERS" =~ ^(anthropic|openai)(,(anthropic|openai))?$ ]] || usage_error "--providers must be anthropic, openai or anthropic,openai (got '$PROVIDERS')"
     check_value --backfill-months "$BACKFILL" '^([0-9]|[1-9][0-9]|1[01][0-9]|120)$' "a whole number from 0 to 120"
     check_value --requester-mode "$REQUESTER_MODE" '^(full|hashed)$' "full or hashed"
     check_value --schedule "$SCHEDULE" '^[0-9*/,-]+( [0-9A-Za-z*/,?-]+){5}$' "an NCRONTAB expression with six fields, for example \"0 0 6 * * *\""
     [ -z "$LOCATION" ] || check_value --location "$LOCATION" '^[a-z0-9]+$' "an Azure region name, for example eastus"
     [ -z "$OUTPUT_ACCOUNT" ] || check_value --output-account "$OUTPUT_ACCOUNT" '^[a-z0-9]{3,24}$' "3-24 lowercase letters and digits"
-    check_value --output-container "$OUTPUT_CONTAINER" '^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])$' "a container name (lowercase letters, digits, '-')"
+    [ -z "$OUTPUT_CONTAINER" ] || check_value --output-container "$OUTPUT_CONTAINER" '^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])$' "a container name (lowercase letters, digits, '-')"
     check_value --output-prefix "$OUTPUT_PREFIX" '^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$' "a folder name"
     [ -z "$CLOUDPI_PRINCIPAL" ] || check_value --cloudpi-principal-id "$CLOUDPI_PRINCIPAL" '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' "an Entra ID object id (a GUID)"
     [ -z "$ALARM_EMAIL" ] || check_value --alarm-email "$ALARM_EMAIL" '^[^@[:space:]"]+@[^@[:space:]"]+\.[^@[:space:]"]+$' "an e-mail address"
@@ -708,21 +858,37 @@ cmd_install() {
         [ "$saved_rg" = "$RESOURCE_GROUP" ] || die "the stack $STACK is already installed in resource group $saved_rg: use --stack <another name> for a second install"
     fi
     need_tool curl
-    # Ask for the keys first, so a missing key stops the install before anything is created.
-    if provider_on anthropic; then ANTHROPIC_KEY="$(read_key anthropic)"; fi
-    if provider_on openai; then OPENAI_KEY="$(read_key openai)"; fi
     WORKDIR="$(mktemp -d)"
     check_az
+    choose_storage
+    # Ask for the keys now, so a missing key stops the install before anything is created.
+    if provider_on anthropic; then ANTHROPIC_KEY="$(read_key anthropic)"; fi
+    if provider_on openai; then OPENAI_KEY="$(read_key openai)"; fi
     fetch_release "$RELEASE"
+    require_existing_account_support
     ensure_resource_group
+    # Your own read access comes first: if you may not give roles on the container, nothing has been deployed yet.
+    [ -z "$EXISTING_ACCOUNT" ] || grant_output "$DEPLOYER_ID" "$DEPLOYER_TYPE" "$BLOB_READER_ROLE" "you read"
     deploy_stack
+    if [ -n "$EXISTING_ACCOUNT" ]; then
+        local function_id; function_id="$(stack_output identityPrincipalId)"
+        if [ -z "$function_id" ]; then
+            $DRY_RUN || die "the stack $STACK has no function identity"
+            log_done "" "let the function write the container $EXISTING_ACCOUNT/$OUTPUT_CONTAINER"
+        else
+            grant_output "$function_id" ServicePrincipal "$BLOB_CONTRIBUTOR_ROLE" "the function write"
+        fi
+        [ -z "$CLOUDPI_PRINCIPAL" ] || grant_output "$CLOUDPI_PRINCIPAL" ServicePrincipal "$BLOB_READER_ROLE" "CloudPi read"
+    fi
     [ -z "$ANTHROPIC_KEY" ] || store_key anthropic "$ANTHROPIC_KEY"
     [ -z "$OPENAI_KEY" ] || store_key openai "$OPENAI_KEY"
     ANTHROPIC_KEY="" OPENAI_KEY=""
     deploy_code
     save_state
     if $DRY_RUN; then log_dry_run_end; return 0; fi
-    log_info "installed. Files go to $(stack_output outputAccountName)/$OUTPUT_CONTAINER/$OUTPUT_PREFIX/ every day at the scheduled time."
+    local account; account="$(stack_output outputAccountName)"
+    log_info "installed. Files go to $account/$OUTPUT_CONTAINER/$OUTPUT_PREFIX/ every day at the scheduled time."
+    log_info "for CloudPi's onboarding screen: storage account $account, container $OUTPUT_CONTAINER, folder $OUTPUT_PREFIX/org=$ORG_ID"
     log_info "start a run now with: ./setup-ai-exporter-azure.sh run-now --stack $STACK"
 }
 
@@ -797,7 +963,7 @@ cmd_status() {
     local run_dir="${latest%/*}/" names name
     echo "last run: ${run_dir%/}"
     names="$(query storage blob list --account-name "$account" --container-name "$container" --prefix "$run_dir" \
-        --auth-mode login --query "[?ends_with(name, '.json')].name" --output tsv 2>/dev/null || true)"
+        --auth-mode login --query "[?ends_with(name, '.json')].name" --output tsv 2>/dev/null | tr -d '\r' || true)"
     for name in $names; do
         echo "--- ${name##*/}"
         if query storage blob download --account-name "$account" --container-name "$container" --name "$name" \
@@ -814,6 +980,9 @@ cmd_uninstall() {
     local account vault answer what manifest="$WORK_ROOT/$RELEASE/ai-exporter-manifest.json" template=""
     account="$(stack_output outputAccountName)"; vault="$(stack_output keyVaultName)"
     what="the exporter stack $STACK in resource group $RESOURCE_GROUP"
+    if $DELETE_DATA && [ -n "$EXISTING_ACCOUNT" ]; then
+        die "the storage account $EXISTING_ACCOUNT is your own, so this script will not delete it: nothing was deleted. Uninstall without --delete-data, then delete the folder $OUTPUT_PREFIX/ in the container $OUTPUT_CONTAINER yourself if you no longer need it"
+    fi
     $DELETE_DATA && what="$what AND the storage account ${account:-<output>} with every FOCUS file (this cannot be undone)"
     if ! $ASSUME_YES; then
         [ -t 0 ] || die "uninstall deletes $what: confirm by running it in a terminal, or add --yes"
@@ -821,7 +990,20 @@ cmd_uninstall() {
         [ "$answer" = "yes" ] || die "not deleted"
     fi
     gw_revoke_all   # while the function's identity still exists
-    if $DELETE_DATA; then
+    if [ -n "$EXISTING_ACCOUNT" ]; then
+        # Your storage account is not part of the stack, so the whole stack can go. Checked once more all the same.
+        local managed; managed="$(stack_storage)" || die "could not check which storage the stack $STACK manages, so it was not deleted: try again"
+        [ -z "$managed" ] || die "the stack $STACK manages a storage account it should not: not deleted. Delete the stack in the Azure portal, keeping that account"
+        local function_id; function_id="$(stack_output identityPrincipalId)"
+        if [ -n "$function_id" ] && [ -n "$OUTPUT_CONTAINER_ID" ]; then
+            mutate role assignment delete --assignee "$function_id" --role "$BLOB_CONTRIBUTOR_ROLE" --scope "$OUTPUT_CONTAINER_ID" --output none \
+                || log_warn "could not remove the function's access to $EXISTING_ACCOUNT/$OUTPUT_CONTAINER: remove the role assignment in the portal"
+        fi
+        log_step "deleting stack $STACK (your storage account $EXISTING_ACCOUNT is not part of it)"
+        mutate stack group delete --name "$STACK" --resource-group "$RESOURCE_GROUP" --action-on-unmanage deleteResources --yes --output none \
+            || die "the stack could not be deleted: see the deployment stack $STACK in the Azure portal"
+        log_info "the storage account $EXISTING_ACCOUNT and its FOCUS files are kept"
+    elif $DELETE_DATA; then
         log_step "deleting stack $STACK and everything in it"
         mutate stack group delete --name "$STACK" --resource-group "$RESOURCE_GROUP" --action-on-unmanage deleteAll --yes --output none \
             || die "the stack could not be deleted: see the deployment stack $STACK in the Azure portal"
@@ -872,9 +1054,10 @@ main() {
             --alarm-email) need_value "$@"; ALARM_EMAIL="$2"; shift 2 ;;
             --output-account) need_value "$@"; OUTPUT_ACCOUNT="$2"; shift 2 ;;
             --output-container) need_value "$@"; OUTPUT_CONTAINER="$2"; shift 2 ;;
-            --output-prefix) need_value "$@"; OUTPUT_PREFIX="$2"; shift 2 ;;
+            --output-prefix) need_value "$@"; OUTPUT_PREFIX="$2"; PREFIX_GIVEN=1; shift 2 ;;
             --cloudpi-principal-id) need_value "$@"; CLOUDPI_PRINCIPAL="$2"; shift 2 ;;
             --expect-sha256) need_value "$@"; EXPECT_SHA="$2"; shift 2 ;;
+            --logs) need_value "$@"; GW_LOGS="$2"; shift 2 ;;
             --name) need_value "$@"; GW_NAME="$2"; shift 2 ;;
             --type) need_value "$@"; GW_TYPE="$2"; shift 2 ;;
             --storage-account) need_value "$@"; GW_ACCOUNT="$2"; shift 2 ;;

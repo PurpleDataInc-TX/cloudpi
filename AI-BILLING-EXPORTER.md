@@ -1,7 +1,7 @@
 # AI billing exporter
 
 The AI billing exporter collects your **Anthropic (Claude)** and **OpenAI** cost and usage every day, converts it to
-**FOCUS 1.5** (the FinOps standard bill format) and writes it to a new private S3 bucket **in your AWS account**.
+**FOCUS 1.5** (the FinOps standard bill format) and writes it to **your own S3 bucket**, in your AWS account.
 It runs as one AWS Lambda; your admin keys stay in your account's Secrets Manager.
 
 On **Azure**, the same exporter runs as an Azure Function: see [Install on Azure](#install-on-azure) below. On **GCP**,
@@ -13,27 +13,27 @@ it runs as a Cloud Run job: see [Install on GCP](#install-on-gcp).
 |---|---|
 | Claude | An **Anthropic Admin API key** (`sk-ant-admin...`): Claude Console → Settings → Admin keys. Only organization admins can create one |
 | OpenAI | An **OpenAI Admin key** (`sk-admin-...`): OpenAI platform → Settings → Organization → Admin keys |
-| AWS | The AWS CLI signed in to the account that will host the exporter, with rights to create CloudFormation stacks, IAM roles, Lambda, S3, Secrets Manager, SSM and EventBridge resources |
+| AWS | The AWS CLI signed in to the account that will host the exporter, with rights to create CloudFormation stacks, IAM roles, Lambda, Secrets Manager, SSM, EventBridge and CloudWatch resources. **No right to create buckets is needed** |
+| A bucket | An existing S3 bucket in the same account and region. You need to be able to upload to it (the Lambda's code goes to its `ai-exporter/` folder) |
 | This machine | `bash`, `curl` and `sha256sum` (or `shasum`) |
 
 You can turn on one provider or both.
 
 ## Install
 
-**Start in CloudPi.** CloudPi's AI cost export onboarding screen gives you the values to install with: your org id,
-CloudPi's AWS account id and an external id. Install with them, then give CloudPi the stack outputs (bucket, prefix
-and read role) on the same screen.
-
 ```bash
-./setup-ai-exporter.sh install --release ai-exporter-0.4.0 --org-id <org id from CloudPi> \
-    --cloudpi-account-id <CloudPi account id> --cloudpi-external-id <external id from CloudPi>
+./setup-ai-exporter.sh install --release ai-exporter-0.5.0 --bucket <your bucket>
 ```
+
+To let CloudPi read the files, add the two values from CloudPi's AI cost export onboarding screen:
+`--cloudpi-account-id <id> --cloudpi-external-id <id>`. The install ends by printing what to enter on that screen: the
+bucket, the folder and the read role.
 
 The script:
 
 1. asks for the admin keys with a hidden prompt (or reads `ANTHROPIC_ADMIN_KEY` / `OPENAI_ADMIN_KEY`);
 2. downloads the release from GitHub and checks the Lambda zip and the template against their SHA-256s;
-3. uploads the zip to a private code bucket (`cloudpi-ai-exporter-code-<account>-<region>`);
+3. checks the bucket, and uploads the zip to its `ai-exporter/` folder;
 4. deploys the CloudFormation stack `cloudpi-ai-exporter`;
 5. stores the keys in the stack's secrets (through a private temporary file, never on a command line);
 6. shows what the next run will collect (a dry run).
@@ -43,6 +43,12 @@ the default 2 gives 3 months with the current one), `--alarm-email you@company.c
 `--region`, `--requester-mode hashed` (hash user ids, names, e-mails and API keys; **CloudPi needs the default `full`**
 for its per-user and per-key views, so use `hashed` only if the files are not for CloudPi). Add `--dry-run` to see
 every change without making it. `--help` lists everything.
+
+**Your bucket.** The script never creates a bucket, changes its settings or deletes it. The exporter reads and writes
+only inside its folder (`ai-billing/`; `--output-prefix` to change). It can also list the bucket's file names. A bucket with its own KMS key works
+when the key's policy lets this account's IAM roles use it. Run logs are small, but are not
+deleted by themselves in your own bucket: add a lifecycle rule on `ai-billing/_runs/` (90 days, say). A stack
+installed by an older release keeps the bucket it created.
 
 **Checking the download.** The installer checks the zip and the template against the SHA-256s in the release's
 manifest, which catches a damaged download. Because the manifest comes from the same release, it does not prove the
@@ -58,7 +64,6 @@ own `--stack` name).
 
 | Resource | Purpose |
 |---|---|
-| S3 bucket `cloudpi-ai-focus-<account>-<region>` | The FOCUS files. Private, encrypted, HTTPS only. **Kept** if you uninstall |
 | Lambda `cloudpi-ai-exporter-exporter` | Does the work, once a day at 06:00 UTC (`--schedule` to change) |
 | Secrets `cloudpi-ai-exporter/anthropic`, `/openai` | The admin keys |
 | SSM parameter `/cloudpi-ai-exporter/config` | The settings |
@@ -88,13 +93,13 @@ with `"allow_smaller": true` in the payload. A negative amount is written as `Ch
 ## What is written where
 
 ```
-s3://cloudpi-ai-focus-<account>-<region>/ai-billing/
-  org=<id>/source=ai_focus/provider=anthropic/year=2026/month=11/
+s3://<your bucket>/ai-billing/
+  org=<AWS account id>/source=ai_focus/provider=anthropic/year=2026/month=11/
       part-<assemblyId>.parquet  all FOCUS 1.5 rows of the month (a new name each time the month is rewritten)
       manifest.json              written last: it names the month's one parquet file; read the month through it
-  org=<id>/source=ai_focus/provider=openai/...
+  org=<AWS account id>/source=ai_focus/provider=openai/...
   _state/<provider>/months/<YYYY-MM>.json    each month's result
-  _runs/<run id>/<provider>-<YYYY-MM>.json   what each run did (kept 90 days)
+  _runs/<run id>/<provider>-<YYYY-MM>.json   what each run did
 ```
 
 Every file is FOCUS 1.5. Besides cost, tokens, model and token type, each row names the Anthropic workspace or OpenAI
@@ -127,7 +132,7 @@ litellm_settings:
   s3_callback_params:
     s3_bucket_name: acme-litellm-logs
     s3_region_name: us-east-1
-    s3_path: gateway-logs            # the folder: give the same value to --prefix below
+    s3_path: gateway-logs            # the folder: give bucket and folder to --logs below
     s3_batch_file_upload: true       # required for volume: many calls per file (see Volume below)
 ```
 
@@ -141,17 +146,21 @@ litellm_settings:
   and add tags for anything else: `{"metadata": {"tags": ["cost_center=4410", "app=search"]}}`. Keys used by agents or
   services: create them without a user, so their calls go to the team or key, not to a person.
 
-**2. Tell the exporter where the logs are, and which bill lines they cover** (the scope: the OpenAI projects or
-Anthropic workspaces whose traffic goes through the gateway; a bill line is split by one gateway only):
+**2. Tell the exporter where the logs are:**
 
 ```
-./setup-ai-exporter.sh add-gateway-source --name litellm-prod --type litellm \
-    --bucket acme-litellm-logs --prefix gateway-logs --openai-projects proj_9xY --anthropic-workspaces wrkspc_01
+./setup-ai-exporter.sh add-gateway-source --logs s3://acme-litellm-logs/gateway-logs
 ```
+
+The logs name the provider, team, user and key, so nothing else is needed for one gateway: it splits every OpenAI and
+Anthropic bill line. **The logs do not name the OpenAI project or Anthropic workspace.** If some of your projects don't
+go through the gateway, their rows are split too (the teams' totals stay right while the projects pay the same prices).
+To prevent that, name the ones that do: `--openai-projects proj_9xY --anthropic-workspaces wrkspc_01`. With two
+gateways each needs its own scope and `--name`: a bill line is split by one gateway only.
 
 Add `--kms-key-arn <arn>` when the log bucket uses SSE-KMS. The command changes only the gateway settings of the stack,
 and gives the Lambda read access to that folder only. If one gateway serves several OpenAI projects or Anthropic
-workspaces, say which calls belong to which with `add-account-map --source litellm-prod --provider openai
+workspaces, say which calls belong to which with `add-account-map --source litellm --provider openai
 --account proj_9xY --model-id <LiteLLM deployment id>` (or `--api-base`, `--key-alias`); without it the split is
 pooled over the scope.
 
@@ -205,15 +214,13 @@ line by **agent**, owner, environment, key and caller.
 | Blob Storage export | on the **ai-gateway** project; S3 (or Azure Blob / GCS for those installs); **file type JSONL**, gzip; any frequency (every 20 minutes to weekly); full history; every field group **except `io` and `prompt`** |
 | Retention | keep the export **38 days** |
 
-**2. Tell the exporter where the export is** (`--prefix` is the export's prefix and the project id), and which
+**2. Tell the exporter where the export is** (the folder is the export's prefix and the project id), and which
 connections bill **directly** to OpenAI or Anthropic. A connection you don't list (Azure OpenAI, Bedrock, Vertex, a
 proxy) is another bill and is never split:
 
 ```
-./setup-ai-exporter.sh add-gateway-source --name langfuse-prod --type langfuse \
-    --bucket acme-langfuse-export --prefix cloudpi-export/<project id> \
-    --connection openai-acme=openai --connection anthropic-acme=anthropic \
-    --openai-projects proj_9xY --anthropic-all
+./setup-ai-exporter.sh add-gateway-source --logs s3://acme-langfuse-export/cloudpi-export/<project id> \
+    --connection openai-acme=openai --connection anthropic-acme=anthropic
 ```
 
 Connection names and metadata field names may use letters, digits, `_`, `.`, `:` and `-` (rename a connection that
@@ -311,9 +318,9 @@ It ends with 0 when every record is accepted, 1 when some are refused, 2 when no
 | See the stack and the last run | `./setup-ai-exporter.sh status` |
 | Run now instead of waiting | `./setup-ai-exporter.sh run-now` |
 | New admin key (rotation) | `./setup-ai-exporter.sh set-key anthropic` (or `openai`) |
-| Gateway sources | `add-gateway-source`, `set-gateway-source`, `remove-gateway-source --name <name>`, `add-account-map`, `list-gateway-sources` (all take `--dry-run`) |
+| Gateway sources | `add-gateway-source`, `set-gateway-source`, `remove-gateway-source`, `add-account-map`, `list-gateway-sources` (all take `--dry-run`) |
 | Move to a new release | `./setup-ai-exporter.sh upgrade ai-exporter-0.4.1` (settings and keys stay) |
-| Remove | `./setup-ai-exporter.sh uninstall` (add `--delete-data` to also delete the bucket and all its billing files; it refuses a bucket with versioning turned on, since old versions would remain) |
+| Remove | `./setup-ai-exporter.sh uninstall` (your bucket and its files stay; `--delete-data` works only for a bucket an older release created) |
 
 ## Install on Azure
 
@@ -322,35 +329,40 @@ one **deployment stack** in one resource group:
 
 | Created | What for |
 |---|---|
-| A storage account (Data Lake Gen2) and container `ai-focus` | The FOCUS files, at `abfss://ai-focus@<account>.dfs.core.windows.net/ai-billing/`; run logs are deleted after 90 days |
+| A small storage account `aihost...` | The function's own (its code package and queue): Azure Functions needs one. No billing data goes there |
 | Key Vault | The admin keys (`anthropic-admin-key`, `openai-admin-key`), stored by the script, never by the template |
 | A function app on Flex Consumption (Python 3.12) | The daily run (timer, 06:00 UTC) and runs on request (queue `ai-exporter-runs`); a run has no time limit to worry about |
-| A managed identity | The function signs in with it everywhere: no keys or connection strings are stored. Shared-key access is off on both storage accounts |
+| A managed identity | The function signs in with it everywhere: no keys or connection strings are stored. Shared-key access is off on its storage account |
 | Application Insights and an alert | A failed run raises the alert (and e-mails `--alarm-email` if given) |
 
 **You need:** the Azure CLI **2.64 or newer**, signed in (`az login`) with **Owner** (or Contributor and User Access
-Administrator) on the resource group, because the template gives the function, you and CloudPi their roles. The region
+Administrator) on the resource group **and on your storage account**, because the install gives the function, you and
+CloudPi their roles. You also need an existing **storage account and container** for the FOCUS files, in the same
+subscription (Data Lake Gen2, that is with the hierarchical namespace on). The region
 must offer Flex Consumption: `az functionapp list-flexconsumption-locations` lists them.
 
 ```bash
-./setup-ai-exporter-azure.sh install --release ai-exporter-0.4.0 --org-id 44 --location eastus \
+./setup-ai-exporter-azure.sh install --release ai-exporter-0.5.0 --location eastus \
+    --container https://<account>.blob.core.windows.net/<container> \
     --cloudpi-principal-id <object id of CloudPi's service principal>
 ```
 
 | Option | Meaning |
 |---|---|
+| `--container` | Your existing container for the FOCUS files (asked for if left out). The script never creates, changes or deletes that account or container: it only gives roles on that **one container** (function: Storage Blob Data Contributor; you and CloudPi: Storage Blob Data Reader) |
 | `--location` | Azure region (needed when the resource group does not exist yet) |
 | `--resource-group` | Resource group to install into (default: the stack name); created if missing, never deleted |
 | `--subscription` | Subscription id (default: the Azure CLI's current one) |
-| `--cloudpi-principal-id` | CloudPi reads the files with this service principal: it gets **Storage Blob Data Reader** on the FOCUS storage account only |
+| `--cloudpi-principal-id` | CloudPi reads the files with this service principal: it gets **Storage Blob Data Reader** on that container only |
 | `--schedule` | Daily run as NCRONTAB with seconds, UTC (default `"0 0 6 * * *"`) |
-| `--output-account`, `--output-container`, `--output-prefix` | Where the FOCUS files go |
+| `--output-prefix` | Folder in the container (default `ai-billing`) |
 
 `--providers`, `--backfill-months`, `--requester-mode`, `--alarm-email`, `--stack`, `--expect-sha256`,
 `--expect-template-sha256` and `--dry-run` work as on AWS. Day to day: `status`, `run-now`, `set-key <provider>`,
-`upgrade <tag>` and `uninstall [--delete-data]`, all with `--stack` when it is not the default. `uninstall` keeps the
-storage account with the FOCUS files (you and CloudPi can still read them) unless `--delete-data`, purges the
-Key Vault, and leaves the resource group.
+`upgrade <tag>` and `uninstall`, all with `--stack` when it is not the default. `uninstall` keeps your storage account
+and its FOCUS files (you and CloudPi can still read them), purges the Key Vault, and leaves the resource group. A stack
+installed by an older release keeps the account it created (`--delete-data` deletes only such an account). Run logs in
+`ai-billing/_runs/` are not deleted by themselves in your own account: add a lifecycle rule if you want that.
 
 **Gateway sources on Azure.** LiteLLM's `azure_storage` logger (a **LiteLLM Enterprise** feature: it refuses to
 start without a premium licence) writes one file per call to a container of a Data Lake Gen2 storage account:
@@ -364,8 +376,7 @@ litellm_settings:
 ```
 
 ```bash
-./setup-ai-exporter-azure.sh add-gateway-source --name litellm-prod --type litellm \
-    --storage-account acmellmlogs --container litellm-logs --openai-projects proj_9xY
+./setup-ai-exporter-azure.sh add-gateway-source --logs https://acmellmlogs.blob.core.windows.net/litellm-logs
 ```
 
 The function gets **Storage Blob Data Reader** on that container only, so you need Owner or User Access Administrator
@@ -375,8 +386,8 @@ LiteLLM names its folders by the gateway's local date (with an account key) or w
 ID), so the exporter dates each file by when it was written instead. Keep the logs **38 days** (a lifecycle
 management rule). `set-gateway-source`, `remove-gateway-source`, `add-account-map` and `list-gateway-sources` work as
 on AWS; each redeploys the installed release's template with the new gateway settings.
-A Langfuse export in Blob Storage works the same way: `--type langfuse` with `--storage-account`, `--container`,
-`--prefix <export prefix>/<project id>` and `--connection` (see [Langfuse AI Gateway](#langfuse-ai-gateway)).
+A Langfuse export in Blob Storage works the same way: `--logs .../<container>/<export prefix>/<project id>` and
+`--connection` (see [Langfuse AI Gateway](#langfuse-ai-gateway)).
 
 ## Install on GCP
 
@@ -385,32 +396,35 @@ in your project, built by Cloud Build from the release's source package (no imag
 
 | Created | What for |
 |---|---|
-| A GCS bucket (uniform access, public access prevented) | The FOCUS files, at `gs://<bucket>/ai-billing/`; run logs are deleted after 90 days |
 | Secret Manager secrets `<stack>-anthropic-admin-key`, `<stack>-openai-admin-key` | The admin keys; only the job's service account may read them. Each install has its own (installs made before 0.4.0 keep `anthropic-admin-key` / `openai-admin-key`); a secret of that name that the install did not create is refused, never taken over |
 | A Cloud Run job (Python 3.12, no retries, up to 4 hours a run) | Runs the exporter; signs in with its own service account, no key file |
 | Cloud Scheduler job `<stack>-daily` | Starts the job daily at 06:00 UTC, as a second service account that may only start it |
 | A Cloud Monitoring alert | A failed run raises it (and e-mails `--alarm-email` if given) |
 
-**You need:** the `gcloud` CLI signed in (`gcloud auth login`) as an **Owner** of the project, and billing turned on
+**You need:** the `gcloud` CLI signed in (`gcloud auth login`) as an **Owner** of the project, an existing **GCS bucket**
+for the FOCUS files (with uniform bucket-level access, the default for new buckets) whose IAM policy you may change,
+and billing turned on
 (the install enables the Cloud Run, Cloud Build, Artifact Registry, Scheduler, Secret Manager and Monitoring APIs).
 
 ```bash
-./setup-ai-exporter-gcp.sh install --release ai-exporter-0.4.0 --org-id 44 --region us-central1 \
+./setup-ai-exporter-gcp.sh install --release ai-exporter-0.5.0 --region us-central1 --bucket <your bucket> \
     --cloudpi-service-account <CloudPi's reader service account e-mail>
 ```
 
 | Option | Meaning |
 |---|---|
-| `--region` | Cloud Run region, for example `us-central1` (the bucket is created there too); it must also offer Cloud Scheduler |
+| `--bucket` | Your existing bucket for the FOCUS files (asked for if left out). The script never creates, changes or deletes it: it only gives the job access to its own folder in it (and to the bucket's file names) |
+| `--region` | Cloud Run region, for example `us-central1`; it must also offer Cloud Scheduler |
 | `--project` | Project id (default: gcloud's current project) |
-| `--cloudpi-service-account` | CloudPi reads the files with this service account: it gets **Storage Object Viewer** on the bucket only |
+| `--cloudpi-service-account` | CloudPi reads the files with this service account: it gets **Storage Object Viewer** on that folder only |
 | `--schedule` | Daily run as a 5-field cron, UTC (default `"0 6 * * *"`) |
-| `--output-bucket`, `--output-prefix` | Where the FOCUS files go (default bucket `<stack>-focus-<project>`) |
+| `--output-prefix` | Folder in the bucket (default `ai-billing`) |
 
 `--providers`, `--backfill-months`, `--requester-mode`, `--alarm-email`, `--stack` (at most 24 characters),
 `--expect-sha256` and `--dry-run` work as on AWS. Day to day: `status`, `run-now`, `set-key <provider>`,
-`upgrade <tag>` and `uninstall [--delete-data]`. `uninstall` keeps the bucket with the FOCUS files (still readable by
-CloudPi) unless `--delete-data`; the job's built images stay in Artifact Registry (`cloud-run-source-deploy`).
+`upgrade <tag>` and `uninstall`. `uninstall` keeps the bucket and its FOCUS files (still readable by CloudPi); a stack
+installed by an older release keeps the bucket it created (`--delete-data` deletes only such a bucket). Run logs in
+`ai-billing/_runs/` are not deleted by themselves in your own bucket: add a lifecycle rule if you want that. The job's built images stay in Artifact Registry (`cloud-run-source-deploy`).
 
 **Gateway sources on GCP.** LiteLLM's `gcs_bucket` logger (a **LiteLLM Enterprise** feature: it refuses to start
 without a premium licence) writes batches of calls to a GCS bucket, in one folder per UTC day:
@@ -419,21 +433,20 @@ without a premium licence) writes batches of calls to a GCS bucket, in one folde
 litellm_settings:
   callbacks: ["gcs_bucket"]
   turn_off_message_logging: true     # usage only: no prompts or responses in the logs
-# environment: GCS_BUCKET_NAME=acme-llm-logs (or acme-llm-logs/gateway-logs: the folder goes to --prefix), and
+# environment: GCS_BUCKET_NAME=acme-llm-logs (or acme-llm-logs/gateway-logs), and
 # GCS_PATH_SERVICE_ACCOUNT when the gateway does not run with a Google identity of its own
 ```
 
 ```bash
-./setup-ai-exporter-gcp.sh add-gateway-source --name litellm-prod --type litellm \
-    --bucket acme-llm-logs --openai-projects proj_9xY
+./setup-ai-exporter-gcp.sh add-gateway-source --logs gs://acme-llm-logs
 ```
 
 The job's service account gets **Storage Object Viewer** on that bucket, so you need permission to change the
 bucket's IAM policy (it may be in another project). Keep the logs **38 days** (a lifecycle rule). `set-gateway-source`,
 `remove-gateway-source`, `add-account-map` and `list-gateway-sources` work as on AWS; each changes only the job's
 settings (no new build).
-A Langfuse export in GCS works the same way: `--type langfuse` with `--bucket`, `--prefix <export prefix>/<project
-id>` and `--connection` (see [Langfuse AI Gateway](#langfuse-ai-gateway)).
+A Langfuse export in GCS works the same way: `--logs gs://<bucket>/<export prefix>/<project id>` and `--connection`
+(see [Langfuse AI Gateway](#langfuse-ai-gateway)).
 
 ## Troubleshooting
 
@@ -448,7 +461,9 @@ id>` and `--connection` (see [Langfuse AI Gateway](#langfuse-ai-gateway)).
 | `the provider returned no data for <month>, which has N rows` (or `less than half`) | The provider answered with an empty or much smaller month, so the old files were kept. It is retried tomorrow; if the smaller month is right, run it once with `"allow_smaller": true` (see "How a run works") |
 | `another run (...) has been writing <provider> <month>` | Two runs overlapped (the schedule and a manual run); the second one left the month to the first. Nothing to do |
 | `the log read hit its hard time limit` | A gateway's logs are too many files to read in one run; the month was still exported. Batch the logs (`s3_batch_file_upload`) |
-| `the bucket ... already exists (kept from an earlier install?)` during install | A deleted stack keeps its bucket: pass `--output-bucket <another name>`, or delete the old bucket first |
+| `cannot use the bucket ...` (or `storage account`) during install | It doesn't exist, you may not use it, or (AWS) it is in another region: ask its owner |
+| `does not use uniform bucket-level access` (GCP) | The job can be limited to its own folder only in a bucket that has it: turn it on, or use another bucket |
+| `has a storage account of its own` (Azure) | The stack was installed by an older release and keeps its account: use `--stack <another name>` for a new install |
 | `no --alarm-email` warning during install | Failed runs raise a CloudWatch alarm that tells nobody: pass `--alarm-email <address>` |
 | `the Azure CLI is version ...; 2.64.0 or newer is needed` | Update the Azure CLI: `az upgrade` |
 | `waiting for the Key Vault permission to take effect` (Azure) | Normal on a new install: the new role reaches Key Vault within a few minutes |
