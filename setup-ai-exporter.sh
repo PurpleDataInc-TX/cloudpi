@@ -40,7 +40,7 @@ die() { log_error "$1"; exit 1; }
 usage_error() { log_error "$1"; echo "Run ./setup-ai-exporter.sh --help for the options." >&2; exit 2; }
 
 DRY_RUN=false ASSUME_YES=false DELETE_DATA=false
-STACK="cloudpi-ai-exporter" REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}" RELEASE="" ORG_ID="" PROVIDERS="anthropic,openai"
+STACK="cloudpi-ai-exporter" REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}" RELEASE="" PROVIDERS="anthropic,openai"
 BACKFILL=2 REQUESTER_MODE="full" SCHEDULE="cron(0 6 * * ? *)" ALARM_EMAIL="" CLOUDPI_ACCOUNT="" CLOUDPI_EXTERNAL_ID=""
 CODE_BUCKET="" OUTPUT_BUCKET_NAME="" OUTPUT_PREFIX="ai-billing" PREFIX_GIVEN="" POSITIONAL="" REGION_FLAG="" EXPECT_SHA="" EXPECT_TEMPLATE_SHA=""
 BUCKET_KMS="" NEW_STACK=true
@@ -206,7 +206,7 @@ check_aws_identity() {
 }
 
 # The bucket is yours: the script never creates one, changes its settings or deletes it.
-choose_bucket() {  # sets OUTPUT_BUCKET_NAME, CODE_BUCKET, ORG_ID and NEW_STACK
+choose_bucket() {  # sets OUTPUT_BUCKET_NAME, CODE_BUCKET and NEW_STACK
     local current given="${OUTPUT_BUCKET_NAME:-$GW_BUCKET}"
     current="$(stack_output OutputBucketName)"
     if [ -n "$current" ]; then       # this stack is installed: its bucket, folders and code bucket stay as they are
@@ -214,9 +214,8 @@ choose_bucket() {  # sets OUTPUT_BUCKET_NAME, CODE_BUCKET, ORG_ID and NEW_STACK
         [ -z "$given" ] || [ "$given" = "$current" ] || die "the stack $STACK already writes to the bucket $current: leave out --bucket, or use --stack <another name> for a second install"
         OUTPUT_BUCKET_NAME="$current"
         CODE_BUCKET="${CODE_BUCKET:-$(stack_param CodeBucket)}"
-        ORG_ID="${ORG_ID:-$(stack_param OrgId)}"
         [ -n "$PREFIX_GIVEN" ] || OUTPUT_PREFIX="$(stack_param OutputPrefix)"
-        [ -n "$CODE_BUCKET" ] && [ -n "$ORG_ID" ] && [ -n "$OUTPUT_PREFIX" ] || die "could not read the settings of the stack $STACK in $REGION"
+        [ -n "$CODE_BUCKET" ] && [ -n "$OUTPUT_PREFIX" ] || die "could not read the settings of the stack $STACK in $REGION"
     else
         if [ -z "$given" ]; then
             [ -t 0 ] || usage_error "--bucket <your S3 bucket for the billing files> is required"
@@ -225,7 +224,6 @@ choose_bucket() {  # sets OUTPUT_BUCKET_NAME, CODE_BUCKET, ORG_ID and NEW_STACK
         check_value --bucket "$given" '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$' "an S3 bucket name (without s3:// or a folder)"
         OUTPUT_BUCKET_NAME="$given"
         CODE_BUCKET="${CODE_BUCKET:-$given}"
-        ORG_ID="${ORG_ID:-$ACCOUNT}"
     fi
     check_bucket "$OUTPUT_BUCKET_NAME"
     [ "$CODE_BUCKET" = "$OUTPUT_BUCKET_NAME" ] || check_bucket "$CODE_BUCKET"
@@ -356,7 +354,7 @@ save_state() {  # ids and names only, never a key; the gateway sources (GW_ line
     local gateway=""
     [ ! -f "$STATE_FILE" ] || gateway="$(grep '^GW_' "$STATE_FILE" || true)"
     (umask 077; { printf '%s\n' "STACK=$STACK" "REGION=$REGION" "RELEASE=$RELEASE" "CODE_BUCKET=$CODE_BUCKET" \
-        "ORG_ID=$ORG_ID" "PROVIDERS=$PROVIDERS"; [ -z "$gateway" ] || printf '%s\n' "$gateway"; } > "$STATE_FILE")
+        "PROVIDERS=$PROVIDERS"; [ -z "$gateway" ] || printf '%s\n' "$gateway"; } > "$STATE_FILE")
 }
 state_get() { sed -n "s/^$1=//p" "$STATE_FILE" | head -n 1; }
 load_state() {
@@ -366,7 +364,7 @@ load_state() {
         die "the stack $STACK is installed in region $saved_region, not $REGION_FLAG"
     fi
     STACK="$(state_get STACK)"; REGION="$saved_region"; RELEASE="$(state_get RELEASE)"
-    CODE_BUCKET="$(state_get CODE_BUCKET)"; ORG_ID="$(state_get ORG_ID)"; PROVIDERS="$(state_get PROVIDERS)"
+    CODE_BUCKET="$(state_get CODE_BUCKET)"; PROVIDERS="$(state_get PROVIDERS)"
 }
 
 show_plan() {  # a dry run of today's plan: which provider-months the next run would collect
@@ -705,9 +703,16 @@ cmd_list_gateway_sources() {
 }
 
 # -- commands --------------------------------------------------------------------------------------------------------
+# Releases before 0.5.0 wrote the FOCUS files to <prefix>/org=<id>/; newer ones write to <prefix>/.
+writes_org_folder() { [[ "$1" =~ ^ai-exporter-0\.([0-4]\.|5\.0\.dev1$) ]]; }
+warn_new_folder() {  # warn_new_folder <release before>: the files move, and CloudPi must be told
+    writes_org_folder "$1" && ! writes_org_folder "$RELEASE" || return 0
+    log_warn "from this release the FOCUS files go to $OUTPUT_PREFIX/, no longer to $OUTPUT_PREFIX/org=<id>/. Change the folder in CloudPi to $OUTPUT_PREFIX, or its costs stop updating. Months collected before stay in the old folder: see 'Upgrading from a release before 0.5.0' in AI-BILLING-EXPORTER.md"
+}
+
 cmd_install() {
+    local before=""; [ ! -f "$STATE_FILE" ] || before="$(state_get RELEASE)"
     [ -n "$RELEASE" ] || usage_error "--release <tag> is required"
-    [ -z "$ORG_ID" ] || check_value --org-id "$ORG_ID" '^[A-Za-z0-9_-]+$' "letters, digits, '_' or '-'"
     [[ "$PROVIDERS" =~ ^(anthropic|openai)(,(anthropic|openai))?$ ]] || usage_error "--providers must be anthropic, openai or anthropic,openai (got '$PROVIDERS')"
     check_value --backfill-months "$BACKFILL" '^([0-9]|[1-9][0-9]|1[01][0-9]|120)$' "a whole number from 0 to 120"
     check_value --requester-mode "$REQUESTER_MODE" '^(full|hashed)$' "full or hashed"
@@ -738,7 +743,7 @@ cmd_install() {
     local enable_anthropic=false enable_openai=false
     provider_on anthropic && enable_anthropic=true
     provider_on openai && enable_openai=true
-    local params=("OrgId=$ORG_ID" "CodeBucket=$CODE_BUCKET" "CodeKey=$(code_key)" "EnableAnthropic=$enable_anthropic"
+    local params=("CodeBucket=$CODE_BUCKET" "CodeKey=$(code_key)" "EnableAnthropic=$enable_anthropic"
                   "EnableOpenAI=$enable_openai" "BackfillMonths=$BACKFILL" "RequesterMode=$REQUESTER_MODE"
                   "ScheduleExpression=$SCHEDULE" "OutputPrefix=$OUTPUT_PREFIX")
     ! $NEW_STACK || params+=("ExistingBucketName=$OUTPUT_BUCKET_NAME")   # an installed stack keeps the bucket it has
@@ -754,13 +759,15 @@ cmd_install() {
     if $DRY_RUN; then log_dry_run_end; return 0; fi
     log_info "installed. Files go to s3://$OUTPUT_BUCKET_NAME/$OUTPUT_PREFIX/ every day at the scheduled time."
     local role; role="$(stack_output CloudPiReadRoleArn)"
-    log_info "for CloudPi's onboarding screen: bucket $OUTPUT_BUCKET_NAME, folder $OUTPUT_PREFIX/org=$ORG_ID${role:+, role $role}"
+    log_info "for CloudPi's onboarding screen: bucket $OUTPUT_BUCKET_NAME, folder $OUTPUT_PREFIX${role:+, role $role}"
+    warn_new_folder "$before"
     log_info "start a run now with: ./setup-ai-exporter.sh run-now --stack $STACK"
 }
 
 cmd_upgrade() {
     [ -n "$POSITIONAL" ] || usage_error "upgrade needs the release tag: ./setup-ai-exporter.sh upgrade <tag>"
     load_state
+    local before="$RELEASE"
     need_tool aws; need_tool curl
     WORKDIR="$(mktemp -d)"
     check_aws_identity
@@ -771,6 +778,8 @@ cmd_upgrade() {
     deploy_stack "CodeBucket=$CODE_BUCKET" "CodeKey=$(code_key)"
     save_state
     show_plan
+    OUTPUT_PREFIX="$(stack_param OutputPrefix)"; OUTPUT_PREFIX="${OUTPUT_PREFIX:-ai-billing}"
+    warn_new_folder "$before"
     if $DRY_RUN; then log_dry_run_end; return 0; fi
     log_info "upgraded to $RELEASE"
 }
@@ -877,7 +886,6 @@ main() {
     while [ $# -gt 0 ]; do
         case "$1" in
             --release) need_value "$@"; RELEASE="$2"; shift 2 ;;
-            --org-id) need_value "$@"; ORG_ID="$2"; shift 2 ;;
             --providers) need_value "$@"; PROVIDERS="$2"; shift 2 ;;
             --region) need_value "$@"; REGION="$2"; REGION_FLAG="$2"; shift 2 ;;
             --stack) need_value "$@"; STACK="$2"; shift 2 ;;

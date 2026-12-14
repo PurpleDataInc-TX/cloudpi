@@ -37,7 +37,6 @@ case "$args" in
     OWN="$(param existingOutputAccount)"; [ ! -f "$FAKE_AZ_DIR/own" ] || OWN=""   # "own": a stack an older release made
     case "$(arg_after --query "$@")" in
       outputs.outputAccountKind.value) [ -n "$OWN" ] && echo existing || echo None ;;
-      parameters.orgId.value) param orgId ;;
       outputs.outputPrefix.value) param outputPrefix ;;
       "resources[].id")
         echo "/subscriptions/$SUB/resourceGroups/x/providers/Microsoft.Storage/storageAccounts/aihostabc123"

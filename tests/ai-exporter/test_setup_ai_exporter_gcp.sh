@@ -124,8 +124,8 @@ t_damaged_package_refused() {
 }
 
 t_release_without_gcp_edition_refused() {
-  make_release ai-exporter-0.2.0 0.2.0 no
-  run install --release ai-exporter-0.2.0 --bucket "$BUCKET" --region us-central1
+  make_release ai-exporter-1.2.0 1.2.0 no
+  run install --release ai-exporter-1.2.0 --bucket "$BUCKET" --region us-central1
   expect "refused" [ "$CODE" -ne 0 ] && expect "says no GCP edition" grep -q "has no GCP edition" <<< "$OUT"
 }
 
@@ -165,7 +165,7 @@ t_install_creates_everything_stores_keys_and_deploys_the_job() {
   grep -q "^us-central1-docker.pkg.dev/acme-billing/cloud-run-source-deploy/cloudpi-ai-exporter:" "$D/built-image" &&
   expect "job settings" log_has "run jobs deploy cloudpi-ai-exporter --image" && log_has "--service-account $JOB_SA" &&
   log_has "--max-retries 0 --task-timeout 4h" &&
-  expect "config for the job" env_has '"org_id": "acme-billing"' && env_has '"backfill_months": 3' &&
+  expect "config for the job" ! env_has '"org_id"' && env_has '"backfill_months": 3' &&
   env_has '"secret_name": "cloudpi-ai-exporter-anthropic-admin-key"' && env_has "OUTPUT_BUCKET: '$BUCKET'" && env_has "GCP_PROJECT: 'acme-billing'" &&
   expect "keys stored before the job is deployed" [ "$(grep -n 'secrets versions add' "$FAKE_GCLOUD_LOG" | tail -1 | cut -d: -f1)" -lt "$(grep -n 'run jobs deploy' "$FAKE_GCLOUD_LOG" | cut -d: -f1)" ] &&
   expect "scheduler may start the job" grep -qF "serviceAccount:$SCHED_SA roles/run.invoker" "$D/job-iam" &&
@@ -225,7 +225,7 @@ import json, sys
 c = json.load(open(sys.argv[1]))['expression']
 assert c == 'resource.name == \"projects/_/buckets/$BUCKET\" || resource.name.startsWith(\"projects/_/buckets/$BUCKET/objects/ai-billing/\")', c" "$D/condition.json" &&
   expect "every grant on it is limited" [ "$(grep -c "buckets add-iam-policy-binding gs://$BUCKET.*--condition-from-file" "$FAKE_GCLOUD_LOG")" -eq 2 ] &&
-  expect "says what to enter in CloudPi" grep -q "bucket $BUCKET, folder ai-billing/org=acme-billing" <<< "$OUT"
+  expect "says what to enter in CloudPi" grep -q "bucket $BUCKET, folder ai-billing" <<< "$OUT" && expect "no org folder" ! grep -q "org=" <<< "$OUT"
 }
 
 t_a_bucket_without_uniform_access_is_refused() {
@@ -241,7 +241,7 @@ t_a_folder_with_files_in_it_is_a_warning() {
 
 older_install() {  # what an install by an older release leaves: its own labelled bucket, an org id, no BUCKET_KIND
   install_ok
-  sed -i -e "s/^OUTPUT_BUCKET=.*/OUTPUT_BUCKET=$OLD_BUCKET/" -e 's/^ORG_ID=.*/ORG_ID=44/' -e '/^BUCKET_KIND=/d' "$STATE"
+  sed -i -e "s/^OUTPUT_BUCKET=.*/OUTPUT_BUCKET=$OLD_BUCKET/" -e 's/^RELEASE=.*/&\nORG_ID=44/' -e '/^BUCKET_KIND=/d' "$STATE"
   echo "cloudpi-ai-exporter" > "$D/bucket-$OLD_BUCKET"; : > "$FAKE_GCLOUD_LOG"
 }
 
@@ -778,6 +778,26 @@ t_reinstalling_needs_no_bucket() {
 t_reinstalling_keeps_the_folder() {
   install_ok --output-prefix custom; run install --release ai-exporter-1.0.0 --region us-central1
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "same folder" env_has "OUTPUT_PREFIX: 'custom'"
+}
+
+t_upgrading_an_older_release_says_the_folder_moves() {
+  install_ok; make_release ai-exporter-1.1.0 1.1.0
+  run upgrade ai-exporter-1.1.0
+  expect "not from a new release" ! grep -q "Change the folder in CloudPi" <<< "$OUT" &&
+  sed -i 's/^RELEASE=.*/RELEASE=ai-exporter-0.4.0/' "$STATE" && run upgrade ai-exporter-1.1.0
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "warns" grep -q "Change the folder in CloudPi to ai-billing, or its costs stop updating" <<< "$OUT" &&
+  sed -i 's/^RELEASE=.*/RELEASE=ai-exporter-0.4.0/' "$STATE"
+  install_ok; expect "a second install warns too" grep -q "Change the folder in CloudPi" <<< "$OUT"
+}
+
+t_an_unknown_org_id_option_is_refused() {
+  run install --release ai-exporter-1.0.0 --org-id 44
+  expect "refused" [ "$CODE" -ne 0 ] && expect "names it" grep -q -- "--org-id" <<< "$OUT"
+}
+
+t_a_new_install_of_a_release_with_an_org_id_is_refused() {
+  make_release ai-exporter-0.4.0 0.4.0; run install --release ai-exporter-0.4.0 --region us-central1 --bucket "$BUCKET"
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says so" grep -q "is too old for this script" <<< "$OUT" && expect "nothing deployed" ! log_has "run jobs deploy"
 }
 
 TESTS="${TESTS:-$(declare -F | awk '{print $3}' | grep '^t_')}"   # TESTS="t_one t_two" runs only those

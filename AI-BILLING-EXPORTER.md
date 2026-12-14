@@ -94,10 +94,10 @@ with `"allow_smaller": true` in the payload. A negative amount is written as `Ch
 
 ```
 s3://<your bucket>/ai-billing/
-  org=<AWS account id>/source=ai_focus/provider=anthropic/year=2026/month=11/
+  source=ai_focus/provider=anthropic/year=2026/month=11/
       part-<assemblyId>.parquet  all FOCUS 1.5 rows of the month (a new name each time the month is rewritten)
       manifest.json              written last: it names the month's one parquet file; read the month through it
-  org=<AWS account id>/source=ai_focus/provider=openai/...
+  source=ai_focus/provider=openai/...
   _state/<provider>/months/<YYYY-MM>.json    each month's result
   _runs/<run id>/<provider>-<YYYY-MM>.json   what each run did
 ```
@@ -114,6 +114,8 @@ project's data residency (`GLOBAL`, `US`, `EU`, ...), for Anthropic the `inferen
 providers' processing regions, not AWS regions; empty when the bill doesn't say.
 
 Only cost and usage totals are collected, never prompts or responses.
+
+**Two installs that share a bucket** need different `--output-prefix` folders, or they overwrite each other's files.
 
 ## Cost per team and user through an LLM gateway (optional)
 
@@ -321,6 +323,19 @@ It ends with 0 when every record is accepted, 1 when some are refused, 2 when no
 | Gateway sources | `add-gateway-source`, `set-gateway-source`, `remove-gateway-source`, `add-account-map`, `list-gateway-sources` (all take `--dry-run`) |
 | Move to a new release | `./setup-ai-exporter.sh upgrade ai-exporter-0.4.1` (settings and keys stay) |
 | Remove | `./setup-ai-exporter.sh uninstall` (your bucket and its files stay; `--delete-data` works only for a bucket an older release created) |
+
+### Upgrading from a release before 0.5.0
+
+Those releases wrote the files to `ai-billing/org=<id>/`. From 0.5.0 they go straight to `ai-billing/`. After `upgrade`:
+
+1. **In CloudPi, change the folder to `ai-billing`.** Until then CloudPi keeps reading the old folder, and its costs stop
+   updating.
+2. **Collect the older months again.** The exporter counts them as done, so they stay in the old folder. Refresh each
+   one by hand, as under [How a run works](#how-a-run-works).
+3. Delete the old `org=<id>/` folder once CloudPi shows every month from the new one.
+
+With `--requester-mode hashed`, the hashes of people and keys change too, because they no longer include the org id.
+Going back to a release before 0.5.0 is not supported.
 
 ## Install on Azure
 

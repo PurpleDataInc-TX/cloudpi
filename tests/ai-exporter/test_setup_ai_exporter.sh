@@ -79,7 +79,7 @@ t_install_deploys_and_stores_keys() {
   expect "stack name" log_has "--stack-name cloudpi-ai-exporter" &&
   expect "IAM capability" log_has "--capabilities CAPABILITY_NAMED_IAM" &&
   expect "parameters from a private file" log_has "--parameter-overrides file://" &&
-  expect "parameters" params_has "OrgId=123456789012" && params_has "ExistingBucketName=acme-billing" && params_has "CodeBucket=acme-billing" && params_has "CodeKey=ai-exporter/bundle-$zsha.zip" &&
+  expect "no org id" ! params_has "OrgId=" && expect "parameters" params_has "ExistingBucketName=acme-billing" && params_has "CodeBucket=acme-billing" && params_has "CodeKey=ai-exporter/bundle-$zsha.zip" &&
   params_has "EnableAnthropic=true" && params_has "EnableOpenAI=true" && params_has "BackfillMonths=3" &&
   params_has "ScheduleExpression=cron(0 6 * * ? *)" &&
   expect "anthropic key stored" [ "$(cat "$FAKE_AWS_DIR/secret-anthropic-AbCdEf")" = "$ANT_KEY" ] &&
@@ -87,7 +87,7 @@ t_install_deploys_and_stores_keys() {
   expect "keys passed as files" log_has "--secret-string file://" &&
   expect "dry run of the plan" log_has '{"mode": "plan", "dry_run": true}' &&
   expect "tasks shown" grep -q "anthropic" <<< "$OUT" &&
-  expect "says what to enter in CloudPi" grep -q "bucket acme-billing, folder ai-billing/org=123456789012" <<< "$OUT"
+  expect "says what to enter in CloudPi" grep -q "bucket acme-billing, folder ai-billing" <<< "$OUT" && expect "no org folder" ! grep -q "org=" <<< "$OUT"
 }
 
 t_keys_never_appear_in_output_logs_or_state() {
@@ -164,7 +164,7 @@ t_upgrade_deploys_the_new_zip_and_keeps_settings() {
   run upgrade ai-exporter-1.1.0
   local zsha; zsha="$(sha "$FAKE_RELEASE_DIR/ai-exporter-1.1.0/ai-exporter-1.1.0.zip")"
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "new code key" params_has "CodeKey=ai-exporter/bundle-$zsha.zip" &&
-  expect "other settings untouched (kept by CloudFormation)" ! params_has "OrgId=" &&
+  expect "other settings untouched (kept by CloudFormation)" ! params_has "BackfillMonths=" &&
   expect "keys not asked again" ! log_has "put-secret-value" &&
   expect "state updated" grep -q "^RELEASE=ai-exporter-1.1.0$" "$AI_EXPORTER_STATE"
 }
@@ -325,7 +325,7 @@ t_add_gateway_source_changes_only_the_gateway_parameters() {
   expect "bucket" up_has '"ParameterKey":"GatewayLogBucketArns","ParameterValue":"arn:aws:s3:::acme-litellm-logs"' &&
   expect "objects" up_has '"ParameterKey":"GatewayLogObjectArns","ParameterValue":"arn:aws:s3:::acme-litellm-logs/gateway-logs/*"' &&
   expect "prefix" up_has '"ParameterKey":"GatewayLogPrefixes","ParameterValue":"gateway-logs/*"' &&
-  expect "everything else as it was" up_has '{"ParameterKey":"OrgId","UsePreviousValue":true}' &&
+  expect "everything else as it was" up_has '{"ParameterKey":"CodeBucket","UsePreviousValue":true}' &&
   up_has '{"ParameterKey":"CloudPiExternalId","UsePreviousValue":true}' &&
   expect "remembered" grep -q "^GW_SOURCE_litellm-prod=" "$AI_EXPORTER_STATE"
 }
@@ -529,7 +529,7 @@ t_your_own_bucket_is_never_deleted() {
 
 t_installing_again_over_an_older_stack_keeps_its_bucket_and_folders() {
   install_older
-  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "its org folder" params_has "OrgId=44" &&
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "no org id" ! params_has "OrgId" &&
   expect "its code bucket" params_has "CodeBucket=cloudpi-ai-exporter-code-123456789012-us-east-1" &&
   expect "still its own bucket" ! params_has "ExistingBucketName" &&
   run install --release ai-exporter-1.0.0 --bucket acme-billing
@@ -639,6 +639,21 @@ t_reinstalling_keeps_the_folder() {
   install_ok; echo "custom" > "$FAKE_AWS_DIR/prefix"
   run install --release ai-exporter-1.0.0
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "same folder" params_has "OutputPrefix=custom"
+}
+
+t_upgrading_an_older_release_says_the_folder_moves() {
+  install_ok; make_release ai-exporter-1.1.0 1.1.0
+  run upgrade ai-exporter-1.1.0
+  expect "not from a new release" ! grep -q "Change the folder in CloudPi" <<< "$OUT" &&
+  sed -i 's/^RELEASE=.*/RELEASE=ai-exporter-0.4.0/' "$AI_EXPORTER_STATE" && run upgrade ai-exporter-1.1.0
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "warns" grep -q "Change the folder in CloudPi to ai-billing, or its costs stop updating" <<< "$OUT" &&
+  sed -i 's/^RELEASE=.*/RELEASE=ai-exporter-0.4.0/' "$AI_EXPORTER_STATE"
+  install_ok; expect "a second install warns too" grep -q "Change the folder in CloudPi" <<< "$OUT"
+}
+
+t_an_unknown_org_id_option_is_refused() {
+  run install --release ai-exporter-1.0.0 --org-id 44
+  expect "refused" [ "$CODE" -ne 0 ] && expect "names it" grep -q -- "--org-id" <<< "$OUT"
 }
 
 TESTS="${TESTS:-$(declare -F | awk '{print $3}' | grep '^t_')}"   # TESTS="t_one t_two" runs only those

@@ -37,7 +37,7 @@ KEY_RETRIES="${AI_EXPORTER_KEY_RETRIES:-12}" KEY_RETRY_SECONDS="${AI_EXPORTER_KE
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 
 DRY_RUN=false ASSUME_YES=false DELETE_DATA=false
-STACK="cloudpi-ai-exporter" RESOURCE_GROUP="" LOCATION="" SUBSCRIPTION="" RELEASE="" ORG_ID=""
+STACK="cloudpi-ai-exporter" RESOURCE_GROUP="" LOCATION="" SUBSCRIPTION="" RELEASE="" OLD_ORG_ID=""
 PROVIDERS="anthropic,openai" BACKFILL=2 REQUESTER_MODE="full" SCHEDULE="0 0 6 * * *" ALARM_EMAIL=""
 OUTPUT_ACCOUNT="" OUTPUT_CONTAINER="" OUTPUT_PREFIX="ai-billing" PREFIX_GIVEN="" CLOUDPI_PRINCIPAL="" POSITIONAL=""
 # your own storage account for the FOCUS files (empty: an older release's stack, which made one of its own)
@@ -255,7 +255,8 @@ write_params() {  # write_params <file> [uninstalling]: the template's parameter
         printf ' "contentVersion": "1.0.0.0", "parameters": {\n'
         printf '  "stackName": {"value": "%s"},\n' "$(json_escape "$STACK")"
         printf '  "location": {"value": "%s"},\n' "$(json_escape "$LOCATION")"
-        printf '  "orgId": {"value": "%s"},\n' "$(json_escape "$ORG_ID")"
+        # releases before 0.5.0 need their org id again whenever they are redeployed; newer ones have none
+        if [ -n "$OLD_ORG_ID" ] && grep -q '"orgId"' "$TEMPLATE_PATH"; then printf '  "orgId": {"value": "%s"},\n' "$(json_escape "$OLD_ORG_ID")"; fi
         printf '  "enableAnthropic": {"value": %s},\n  "enableOpenAI": {"value": %s},\n' "$ant" "$oai"
         printf '  "backfillMonths": {"value": %s},\n' "$BACKFILL"
         printf '  "requesterMode": {"value": "%s"},\n' "$REQUESTER_MODE"
@@ -332,7 +333,7 @@ blob_location() {  # blob_location <flag> <url>: sets BLOB_ACCOUNT, BLOB_CONTAIN
     fi
 }
 
-choose_storage() {  # sets EXISTING_ACCOUNT (or OUTPUT_ACCOUNT), EXISTING_URL, OUTPUT_CONTAINER, OUTPUT_CONTAINER_ID and ORG_ID
+choose_storage() {  # sets EXISTING_ACCOUNT (or OUTPUT_ACCOUNT), EXISTING_URL, OUTPUT_CONTAINER and OUTPUT_CONTAINER_ID
     local account="${OUTPUT_ACCOUNT:-$GW_ACCOUNT}" container="${OUTPUT_CONTAINER:-$GW_CONTAINER}" current
     if [[ "$container" == *://* ]]; then
         blob_location --container "$container"
@@ -346,10 +347,8 @@ choose_storage() {  # sets EXISTING_ACCOUNT (or OUTPUT_ACCOUNT), EXISTING_URL, O
         { [ -z "$account" ] || [ "$account" = "$current" ]; } && { [ -z "$container" ] || [ "$container" = "$current_container" ]; } \
             || die "the stack $STACK already writes to $current/$current_container: leave out --container, or use --stack <another name> for a second install"
         account="$current"; container="$current_container"
-        [ -n "$ORG_ID" ] || [ ! -f "$STATE_FILE" ] || ORG_ID="$(state_get ORG_ID)"
-        [ -n "$ORG_ID" ] || ORG_ID="$(query stack group show --name "$STACK" --resource-group "$RESOURCE_GROUP" --query parameters.orgId.value --output tsv 2>/dev/null || true)"
         [ -n "$PREFIX_GIVEN" ] || OUTPUT_PREFIX="$(stack_output outputPrefix)"
-        [ -n "$ORG_ID" ] && [ -n "$container" ] && [ -n "$OUTPUT_PREFIX" ] || die "could not read the settings of the stack $STACK in $RESOURCE_GROUP"
+        [ -n "$container" ] && [ -n "$OUTPUT_PREFIX" ] || die "could not read the settings of the stack $STACK in $RESOURCE_GROUP"
         if [ "$(stack_output outputAccountKind)" != existing ]; then   # an older release's stack: the account is its own
             OUTPUT_ACCOUNT="$account"; OUTPUT_CONTAINER="$container"
             return 0
@@ -362,7 +361,6 @@ choose_storage() {  # sets EXISTING_ACCOUNT (or OUTPUT_ACCOUNT), EXISTING_URL, O
             [ -z "$BLOB_FOLDER" ] || usage_error "give the container without a folder (pass the folder as --output-prefix)"
             account="$BLOB_ACCOUNT"; container="$BLOB_CONTAINER"
         fi
-        ORG_ID="${ORG_ID:-$SUBSCRIPTION}"
     fi
     check_value --storage-account "$account" '^[a-z0-9]{3,24}$' "a storage account name (3-24 lowercase letters and digits)"
     check_value --container "$container" '^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])$' "a container name (lowercase letters, digits, '-')"
@@ -460,7 +458,7 @@ store_key() {  # store_key <provider> <key>: through a private temporary file, n
 save_state() {  # ids and names only, never a key
     $DRY_RUN && return 0
     (umask 077; printf '%s\n' "STACK=$STACK" "RESOURCE_GROUP=$RESOURCE_GROUP" "LOCATION=$LOCATION" \
-        "SUBSCRIPTION=$SUBSCRIPTION" "RELEASE=$RELEASE" "ORG_ID=$ORG_ID" "PROVIDERS=$PROVIDERS" \
+        "SUBSCRIPTION=$SUBSCRIPTION" "RELEASE=$RELEASE" "PROVIDERS=$PROVIDERS" \
         "OUTPUT_CONTAINER_ID=$OUTPUT_CONTAINER_ID" > "$STATE_FILE")
 }
 state_get() { sed -n "s/^$1=//p" "$STATE_FILE" | head -n 1; }
@@ -472,7 +470,7 @@ load_state() {
         die "the stack $STACK is installed in subscription $saved_sub, not $SUBSCRIPTION"
     fi
     STACK="$(state_get STACK)"; RESOURCE_GROUP="$(state_get RESOURCE_GROUP)"; LOCATION="$(state_get LOCATION)"
-    SUBSCRIPTION="$saved_sub"; RELEASE="$(state_get RELEASE)"; ORG_ID="$(state_get ORG_ID)"; PROVIDERS="$(state_get PROVIDERS)"
+    SUBSCRIPTION="$saved_sub"; RELEASE="$(state_get RELEASE)"; PROVIDERS="$(state_get PROVIDERS)"
     OUTPUT_CONTAINER_ID="$(state_get OUTPUT_CONTAINER_ID)"
 }
 load_params() {  # the install's own settings, so an upgrade or uninstall redeploys exactly them
@@ -480,7 +478,7 @@ load_params() {  # the install's own settings, so an upgrade or uninstall redepl
     BACKFILL="$(param_get backfillMonths)"; REQUESTER_MODE="$(param_get requesterMode)"; SCHEDULE="$(param_get schedule)"
     OUTPUT_ACCOUNT="$(param_get outputAccountName)"; OUTPUT_CONTAINER="$(param_get outputContainer)"
     OUTPUT_PREFIX="$(param_get outputPrefix)"; CLOUDPI_PRINCIPAL="$(param_get cloudPiPrincipalId)"
-    ALARM_EMAIL="$(param_get alarmEmail)"
+    ALARM_EMAIL="$(param_get alarmEmail)"; OLD_ORG_ID="$(param_get orgId)"
     EXISTING_ACCOUNT="$(param_get existingOutputAccount)"; EXISTING_URL="$(param_get existingOutputUrl)"
 }
 
@@ -840,9 +838,16 @@ gw_revoke_all() {  # uninstall: remove every log container read access while the
 }
 
 # -- commands --------------------------------------------------------------------------------------------------------
+# Releases before 0.5.0 wrote the FOCUS files to <prefix>/org=<id>/; newer ones write to <prefix>/.
+writes_org_folder() { [[ "$1" =~ ^ai-exporter-0\.([0-4]\.|5\.0\.dev1$) ]]; }
+warn_new_folder() {  # warn_new_folder <release before>: the files move, and CloudPi must be told
+    writes_org_folder "$1" && ! writes_org_folder "$RELEASE" || return 0
+    log_warn "from this release the FOCUS files go to $OUTPUT_PREFIX/, no longer to $OUTPUT_PREFIX/org=<id>/. Change the folder in CloudPi to $OUTPUT_PREFIX, or its costs stop updating. Months collected before stay in the old folder: see 'Upgrading from a release before 0.5.0' in AI-BILLING-EXPORTER.md"
+}
+
 cmd_install() {
+    local before=""; [ ! -f "$STATE_FILE" ] || before="$(state_get RELEASE)"
     [ -n "$RELEASE" ] || usage_error "--release <tag> is required"
-    [ -z "$ORG_ID" ] || check_value --org-id "$ORG_ID" '^[A-Za-z0-9_-]+$' "letters, digits, '_' or '-'"
     [[ "$PROVIDERS" =~ ^(anthropic|openai)(,(anthropic|openai))?$ ]] || usage_error "--providers must be anthropic, openai or anthropic,openai (got '$PROVIDERS')"
     check_value --backfill-months "$BACKFILL" '^([0-9]|[1-9][0-9]|1[01][0-9]|120)$' "a whole number from 0 to 120"
     check_value --requester-mode "$REQUESTER_MODE" '^(full|hashed)$' "full or hashed"
@@ -888,13 +893,15 @@ cmd_install() {
     if $DRY_RUN; then log_dry_run_end; return 0; fi
     local account; account="$(stack_output outputAccountName)"
     log_info "installed. Files go to $account/$OUTPUT_CONTAINER/$OUTPUT_PREFIX/ every day at the scheduled time."
-    log_info "for CloudPi's onboarding screen: storage account $account, container $OUTPUT_CONTAINER, folder $OUTPUT_PREFIX/org=$ORG_ID"
+    log_info "for CloudPi's onboarding screen: storage account $account, container $OUTPUT_CONTAINER, folder $OUTPUT_PREFIX"
+    warn_new_folder "$before"
     log_info "start a run now with: ./setup-ai-exporter-azure.sh run-now --stack $STACK"
 }
 
 cmd_upgrade() {
     [ -n "$POSITIONAL" ] || usage_error "upgrade needs the release tag: ./setup-ai-exporter-azure.sh upgrade <tag>"
     load_state; load_params
+    local before="$RELEASE"
     need_tool curl
     WORKDIR="$(mktemp -d)"
     check_az
@@ -912,6 +919,7 @@ cmd_upgrade() {
     deploy_stack
     deploy_code
     save_state
+    warn_new_folder "$before"
     if $DRY_RUN; then log_dry_run_end; return 0; fi
     log_info "upgraded to $RELEASE"
 }
@@ -1042,7 +1050,6 @@ main() {
     while [ $# -gt 0 ]; do
         case "$1" in
             --release) need_value "$@"; RELEASE="$2"; shift 2 ;;
-            --org-id) need_value "$@"; ORG_ID="$2"; shift 2 ;;
             --location) need_value "$@"; LOCATION="$2"; shift 2 ;;
             --resource-group) need_value "$@"; RESOURCE_GROUP="$2"; shift 2 ;;
             --subscription) need_value "$@"; SUBSCRIPTION="$2"; shift 2 ;;

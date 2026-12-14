@@ -36,7 +36,7 @@ IAM_RETRIES="${AI_EXPORTER_IAM_RETRIES:-12}" IAM_RETRY_SECONDS="${AI_EXPORTER_IA
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 
 DRY_RUN=false ASSUME_YES=false DELETE_DATA=false
-STACK="cloudpi-ai-exporter" PROJECT="" REGION="" RELEASE="" ORG_ID="" PROVIDERS="anthropic,openai" BACKFILL=2
+STACK="cloudpi-ai-exporter" PROJECT="" REGION="" RELEASE="" OLD_ORG_ID="" PROVIDERS="anthropic,openai" BACKFILL=2
 REQUESTER_MODE="full" SCHEDULE="0 6 * * *" ALARM_EMAIL="" OUTPUT_BUCKET="" OUTPUT_PREFIX="ai-billing" PREFIX_GIVEN="" CLOUDPI_SA=""
 BUCKET_KIND=""   # "existing": the bucket is yours (the script never changes or deletes it); empty: an older release made it
 POSITIONAL="" EXPECT_SHA="" SOURCE_PATH="" SOURCE_SHA="" WORKDIR="" ACCOUNT=""
@@ -279,7 +279,9 @@ write_env_file() {  # write_env_file <file>: the job's environment (no secrets: 
     local file="$1" ant=false oai=false ant_secret="" oai_secret="" config
     if provider_on anthropic; then ant=true; ant_secret="$(secret_id anthropic)"; fi
     if provider_on openai; then oai=true; oai_secret="$(secret_id openai)"; fi
-    config="{\"org_id\": \"$(json_escape "$ORG_ID")\", \"output\": {\"bucket\": \"$OUTPUT_BUCKET\", \"prefix\": \"$(json_escape "$OUTPUT_PREFIX")\"},"
+    # releases before 0.5.0 stop without their org id; newer ones have none, and ignore it
+    config="{"; [ -z "$OLD_ORG_ID" ] || config="{\"org_id\": \"$(json_escape "$OLD_ORG_ID")\", "
+    config="$config\"output\": {\"bucket\": \"$OUTPUT_BUCKET\", \"prefix\": \"$(json_escape "$OUTPUT_PREFIX")\"},"
     config="$config \"requester_mode\": \"$REQUESTER_MODE\", \"backfill_months\": $BACKFILL, \"sources\": {"
     config="$config \"anthropic\": {\"enabled\": $ant, \"secret_name\": \"$ant_secret\"},"
     config="$config \"openai\": {\"enabled\": $oai, \"secret_name\": \"$oai_secret\"}}$(gw_config)}"
@@ -368,13 +370,13 @@ ensure_secret() {  # ensure_secret <provider>: the secret, readable by the job's
 }
 
 # The bucket is yours: the script never creates one, changes its settings or deletes it.
-choose_bucket() {  # sets OUTPUT_BUCKET, ORG_ID and BUCKET_KIND
+choose_bucket() {  # sets OUTPUT_BUCKET and BUCKET_KIND
     local given="${OUTPUT_BUCKET:-$GW_BUCKET}"
     if [ -f "$STATE_FILE" ]; then    # this stack is installed: its bucket and folders stay as they are
         local current; current="$(state_get OUTPUT_BUCKET)"
         [ -z "$given" ] || [ "$given" = "$current" ] || die "the stack $STACK already writes to the bucket $current: leave out --bucket, or use --stack <another name> for a second install"
         OUTPUT_BUCKET="$current"; BUCKET_KIND="$(state_get BUCKET_KIND)"
-        ORG_ID="${ORG_ID:-$(state_get ORG_ID)}"
+        OLD_ORG_ID="$(state_get ORG_ID)"
         [ -n "$PREFIX_GIVEN" ] || OUTPUT_PREFIX="$(state_get OUTPUT_PREFIX)"
     else
         if [ -z "$given" ]; then
@@ -382,7 +384,6 @@ choose_bucket() {  # sets OUTPUT_BUCKET, ORG_ID and BUCKET_KIND
             read -r -p "GCS bucket for the billing files (it must exist already): " given
         fi
         OUTPUT_BUCKET="$given"; BUCKET_KIND="existing"
-        ORG_ID="${ORG_ID:-$PROJECT}"
     fi
     check_value --bucket "$OUTPUT_BUCKET" '^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$' "a GCS bucket name (without gs:// or a folder)"
     query storage buckets describe "gs://$OUTPUT_BUCKET" --format='value(name)' > /dev/null 2>&1 \
@@ -501,7 +502,7 @@ read_key() {  # read_key <provider>: prints the key; from the environment, else 
 POLICY="" CHANNEL=""
 save_state() {  # ids and names only, never a key
     $DRY_RUN && return 0
-    (umask 077; printf '%s\n' "STACK=$STACK" "PROJECT=$PROJECT" "REGION=$REGION" "RELEASE=$RELEASE" "ORG_ID=$ORG_ID" \
+    (umask 077; printf '%s\n' "STACK=$STACK" "PROJECT=$PROJECT" "REGION=$REGION" "RELEASE=$RELEASE" ${OLD_ORG_ID:+"ORG_ID=$OLD_ORG_ID"} \
         "PROVIDERS=$PROVIDERS" "OUTPUT_BUCKET=$OUTPUT_BUCKET" "OUTPUT_PREFIX=$OUTPUT_PREFIX" "SCHEDULE=$SCHEDULE" \
         "BACKFILL=$BACKFILL" "REQUESTER_MODE=$REQUESTER_MODE" "BUCKET_KIND=$BUCKET_KIND" \
         "ALERT_POLICY=$POLICY" "ALERT_CHANNEL=$CHANNEL" "SECRET_anthropic=$SECRET_anthropic" "SECRET_openai=$SECRET_openai" > "$STATE_FILE")
@@ -511,7 +512,7 @@ load_state() {
     [ -f "$STATE_FILE" ] || die "no install found for stack $STACK ($STATE_FILE is missing): run ./setup-ai-exporter-gcp.sh install first, or pass --stack <name>"
     local saved; saved="$(state_get PROJECT)"
     if [ -n "$PROJECT" ] && [ "$PROJECT" != "$saved" ]; then die "the stack $STACK is installed in project $saved, not $PROJECT"; fi
-    PROJECT="$saved"; REGION="$(state_get REGION)"; RELEASE="$(state_get RELEASE)"; ORG_ID="$(state_get ORG_ID)"
+    PROJECT="$saved"; REGION="$(state_get REGION)"; RELEASE="$(state_get RELEASE)"; OLD_ORG_ID="$(state_get ORG_ID)"
     PROVIDERS="$(state_get PROVIDERS)"; OUTPUT_BUCKET="$(state_get OUTPUT_BUCKET)"; OUTPUT_PREFIX="$(state_get OUTPUT_PREFIX)"
     SCHEDULE="$(state_get SCHEDULE)"; POLICY="$(state_get ALERT_POLICY)"; CHANNEL="$(state_get ALERT_CHANNEL)"
     BUCKET_KIND="$(state_get BUCKET_KIND)"
@@ -843,10 +844,17 @@ gw_revoke_all() {  # uninstall: remove the job's read access to every log bucket
 }
 
 # -- commands --------------------------------------------------------------------------------------------------------
+# Releases before 0.5.0 wrote the FOCUS files to <prefix>/org=<id>/; newer ones write to <prefix>/.
+writes_org_folder() { [[ "$1" =~ ^ai-exporter-0\.([0-4]\.|5\.0\.dev1$) ]]; }
+warn_new_folder() {  # warn_new_folder <release before>: the files move, and CloudPi must be told
+    writes_org_folder "$1" && ! writes_org_folder "$RELEASE" || return 0
+    log_warn "from this release the FOCUS files go to $OUTPUT_PREFIX/, no longer to $OUTPUT_PREFIX/org=<id>/. Change the folder in CloudPi to $OUTPUT_PREFIX, or its costs stop updating. Months collected before stay in the old folder: see 'Upgrading from a release before 0.5.0' in AI-BILLING-EXPORTER.md"
+}
+
 cmd_install() {
+    local before=""; [ ! -f "$STATE_FILE" ] || before="$(state_get RELEASE)"
     [ -n "$RELEASE" ] || usage_error "--release <tag> is required"
     [ -n "$REGION" ] || usage_error "--region <region> is required, for example us-central1"
-    [ -z "$ORG_ID" ] || check_value --org-id "$ORG_ID" '^[A-Za-z0-9_-]+$' "letters, digits, '_' or '-'"
     check_value --region "$REGION" '^[a-z]+-[a-z]+[0-9]+$' "a Cloud Run region, for example us-central1"
     [[ "$PROVIDERS" =~ ^(anthropic|openai)(,(anthropic|openai))?$ ]] || usage_error "--providers must be anthropic, openai or anthropic,openai (got '$PROVIDERS')"
     check_value --backfill-months "$BACKFILL" '^([0-9]|[1-9][0-9]|1[01][0-9]|120)$' "a whole number from 0 to 120"
@@ -862,6 +870,7 @@ cmd_install() {
         [ "$(state_get PROJECT)" = "$PROJECT" ] || die "the stack $STACK is already installed in project $(state_get PROJECT): use --stack <another name> for a second install"
         POLICY="$(state_get ALERT_POLICY)"; CHANNEL="$(state_get ALERT_CHANNEL)"
     fi
+    [ -f "$STATE_FILE" ] || ! writes_org_folder "$RELEASE" || die "release $RELEASE is too old for this script. Use ai-exporter-0.5.0 or newer"
     choose_bucket
     # Ask for the keys now, so a missing key stops the install before anything is created.
     if provider_on anthropic; then ANTHROPIC_KEY="$(read_key anthropic)"; fi
@@ -892,13 +901,15 @@ cmd_install() {
     save_state
     if $DRY_RUN; then log_dry_run_end; return 0; fi
     log_info "installed. Files go to gs://$OUTPUT_BUCKET/$OUTPUT_PREFIX/ every day at \"$SCHEDULE\" UTC."
-    log_info "for CloudPi's onboarding screen: bucket $OUTPUT_BUCKET, folder $OUTPUT_PREFIX/org=$ORG_ID${CLOUDPI_SA:+, read by $CLOUDPI_SA}"
+    log_info "for CloudPi's onboarding screen: bucket $OUTPUT_BUCKET, folder $OUTPUT_PREFIX${CLOUDPI_SA:+, read by $CLOUDPI_SA}"
+    warn_new_folder "$before"
     log_info "start a run now with: ./setup-ai-exporter-gcp.sh run-now --stack $STACK"
 }
 
 cmd_upgrade() {
     [ -n "$POSITIONAL" ] || usage_error "upgrade needs the release tag: ./setup-ai-exporter-gcp.sh upgrade <tag>"
     load_state
+    local before="$RELEASE"
     [ -f "$PARAMS_STATE" ] || die "the settings of stack $STACK are missing ($PARAMS_STATE): run install again with the same options"
     need_tool curl
     WORKDIR="$(mktemp -d)"
@@ -906,6 +917,7 @@ cmd_upgrade() {
     fetch_release "$POSITIONAL"
     deploy_job "$PARAMS_STATE"           # the same environment (settings) as installed; only the code changes
     save_state
+    warn_new_folder "$before"
     if $DRY_RUN; then log_dry_run_end; return 0; fi
     log_info "upgraded to $RELEASE"
 }
@@ -1025,7 +1037,6 @@ main() {
     while [ $# -gt 0 ]; do
         case "$1" in
             --release) need_value "$@"; RELEASE="$2"; shift 2 ;;
-            --org-id) need_value "$@"; ORG_ID="$2"; shift 2 ;;
             --region) need_value "$@"; REGION="$2"; shift 2 ;;
             --project) need_value "$@"; PROJECT="$2"; shift 2 ;;
             --providers) need_value "$@"; PROVIDERS="$2"; shift 2 ;;

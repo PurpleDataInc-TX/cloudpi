@@ -147,7 +147,7 @@ t_install_creates_the_group_deploys_the_stack_stores_keys_and_uploads_the_code()
   expect "release template" log_has "ai-exporter-azure-template.json" &&
   expect "unmanaged resources are deleted" log_has "--action-on-unmanage deleteResources" &&
   expect "subscription named on every call" every_change_names_the_subscription &&
-  expect "parameters" params_has orgId "\"$SUB\"" && params_has location '"eastus"' && params_has backfillMonths 3 &&
+  expect "no org id" ! grep -q orgId "$FAKE_AZ_DIR/params.json" && expect "parameters" params_has location '"eastus"' && params_has backfillMonths 3 &&
   params_has enableAnthropic true && params_has enableOpenAI true && params_has schedule '"0 0 6 * * *"' &&
   params_has deployerObjectId '"99999999-8888-7777-6666-555555555555"' && params_has deployerPrincipalType '"User"' &&
   params_has alarmEmail '"ops@example.com"' && params_has uninstalling false &&
@@ -159,7 +159,7 @@ t_install_creates_the_group_deploys_the_stack_stores_keys_and_uploads_the_code()
   expect "no remote build" log_has "--build-remote false" &&
   expect "keys stored before the code runs" [ "$(grep -n 'keyvault secret set' "$FAKE_AZ_LOG" | tail -1 | cut -d: -f1)" -lt "$(grep -n 'config-zip' "$FAKE_AZ_LOG" | cut -d: -f1)" ] &&
   expect "to your own account" params_has existingOutputAccount '"acmebilling"' && params_has existingOutputUrl '"https://acmebilling.blob.core.windows.net/"' && params_has outputContainer '"billing"' &&
-  expect "says what to enter in CloudPi" grep -q "storage account acmebilling, container billing, folder ai-billing/org=$SUB" <<< "$OUT" &&
+  expect "says what to enter in CloudPi" grep -q "storage account acmebilling, container billing, folder ai-billing" <<< "$OUT" && expect "no org folder" ! grep -q "org=" <<< "$OUT" &&
   expect "state written" grep -q "SUBSCRIPTION=$SUB" "$STATE" && expect "settings kept" grep -q '"backfillMonths": {"value": 3}' "$PARAMS"
 }
 
@@ -245,7 +245,7 @@ t_keys_never_appear_in_output_logs_or_state() {
 t_dry_run_changes_nothing() {
   run install --release ai-exporter-1.0.0 --container "$CONTAINER" --location eastus --dry-run
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "says dry run" grep -q "dry run finished" <<< "$OUT" &&
-  expect "shows the parameters" grep -q "parameter orgId=\"$SUB\"" <<< "$OUT" &&
+  expect "shows the parameters" grep -q "parameter location=\"eastus\"" <<< "$OUT" &&
   expect "no group created" ! grep -q "^az group create" "$FAKE_AZ_LOG" && expect "no stack deployed" [ ! -f "$FAKE_AZ_DIR/stack" ] &&
   expect "no key stored" ! log_has "keyvault secret set" && expect "no code uploaded" ! log_has "config-zip" &&
   expect "no state" [ ! -f "$STATE" ] && expect "no key in the output" ! grep -qF "$OAI_KEY" <<< "$OUT"
@@ -306,13 +306,13 @@ t_a_flat_or_firewalled_account_is_a_warning() {
 
 t_reinstalling_needs_no_container() {
   install_ok; run install --release ai-exporter-1.0.0 --location eastus
-  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "same account" params_has existingOutputAccount '"acmebilling"' && params_has orgId "\"$SUB\""
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "same account" params_has existingOutputAccount '"acmebilling"'
 }
 
 t_installing_again_over_an_older_stack_keeps_its_account_and_folders() {
   older_install; run install --release ai-exporter-1.0.0 --location eastus
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "its own account" params_has existingOutputAccount '""' && params_has outputAccountName '"aifocusabc123"' &&
-  expect "its container and org" params_has outputContainer '"ai-focus"' && params_has orgId '"44"' &&
+  expect "its container and org" params_has outputContainer '"ai-focus"' && expect "no org id for the new release" ! grep -q orgId "$FAKE_AZ_DIR/params.json" &&
   expect "no roles given by the script" ! log_has "role assignment create" &&
   install_ok
   expect "cannot be moved" [ "$CODE" -ne 0 ] && expect "says so" grep -q "already writes to aifocusabc123/ai-focus" <<< "$OUT"
@@ -384,7 +384,7 @@ t_upgrade_redeploys_the_new_template_with_the_same_settings_and_new_code() {
   run upgrade ai-exporter-1.1.0
   expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
   expect "same settings" params_has backfillMonths 4 && params_has cloudPiPrincipalId '"0f0f0f0f-1111-2222-3333-444444444444"' &&
-  params_has orgId "\"$SUB\"" && params_has location '"eastus"' &&
+  params_has location '"eastus"' &&
   expect "new code" grep -q "ai-exporter-azure-1.1.0.zip" "$FAKE_AZ_DIR/deployed-zip" &&
   expect "keys not touched" ! ls "$FAKE_AZ_DIR"/secret-* > /dev/null 2>&1 &&
   expect "release recorded" grep -q "RELEASE=ai-exporter-1.1.0" "$STATE"
@@ -394,8 +394,9 @@ t_upgrade_redeploys_the_new_template_with_the_same_settings_and_new_code() {
 
 older_install() {  # what an install by an older release leaves: a storage account of the stack's own, and an org id
   install_ok; touch "$FAKE_AZ_DIR/own"
-  sed -i -e '/"existingOutput/d' -e 's/"orgId": {"value": "[^"]*"/"orgId": {"value": "44"/' -e 's/"outputContainer": {"value": "[^"]*"/"outputContainer": {"value": "ai-focus"/' "$PARAMS" "$FAKE_AZ_DIR/deployed.json"
-  sed -i -e 's/^ORG_ID=.*/ORG_ID=44/' -e '/^OUTPUT_CONTAINER_ID=/d' "$STATE"
+  sed -i -e '/"existingOutput/d' -e 's/^  "location": .*/&\n  "orgId": {"value": "44"},/' -e 's/"outputContainer": {"value": "[^"]*"/"outputContainer": {"value": "ai-focus"/' "$PARAMS" "$FAKE_AZ_DIR/deployed.json"
+  sed -i '/^OUTPUT_CONTAINER_ID=/d' "$STATE"
+  sed -i 's/"parameters": {/&"orgId": {"type": "string"}, /' "$T/work/ai-exporter-1.0.0/ai-exporter-azure-template.json"   # the template it was installed with
   : > "$FAKE_AZ_LOG"
 }
 
@@ -483,7 +484,7 @@ t_add_gateway_source_grants_the_container_and_redeploys_with_the_source() {
   expect "source in the template" gw_param_has '{"name":"litellm","type":"litellm","storage":"blob","account":"acmellmlogs","bucket":"litellm-logs","prefix":"","scope":{"openai":{"projects":["proj_1","proj_2"]}},"no_person_ids":["admin"]}' &&
   expect "empty account map" map_param_has '"gatewayAccountMap": {"value": []}' &&
   expect "the install's own deployer kept" params_has deployerObjectId '"99999999-8888-7777-6666-555555555555"' &&
-  expect "other settings kept" params_has orgId "\"$SUB\"" &&
+  expect "other settings kept" params_has location '"eastus"' &&
   expect "code not uploaded again" ! log_has "config-zip" &&
   expect "every call names the subscription" every_change_names_the_subscription &&
   run list-gateway-sources
@@ -761,6 +762,21 @@ t_nothing_is_deployed_or_deleted_when_the_stacks_storage_cannot_be_checked() {
   expect "upgrade refused" [ "$CODE" -ne 0 ] && expect "says why" grep -q "could not check which storage" <<< "$OUT" && expect "not deployed" [ ! -f "$FAKE_AZ_DIR/params.json" ] &&
   run uninstall --yes
   expect "uninstall refused" [ "$CODE" -ne 0 ] && expect "not deleted" ! log_has "stack group delete"
+}
+
+t_upgrading_an_older_release_says_the_folder_moves() {
+  install_ok; make_release ai-exporter-1.1.0 1.1.0
+  run upgrade ai-exporter-1.1.0
+  expect "not from a new release" ! grep -q "Change the folder in CloudPi" <<< "$OUT" &&
+  sed -i 's/^RELEASE=.*/RELEASE=ai-exporter-0.4.0/' "$STATE" && run upgrade ai-exporter-1.1.0
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] && expect "warns" grep -q "Change the folder in CloudPi to ai-billing, or its costs stop updating" <<< "$OUT" &&
+  sed -i 's/^RELEASE=.*/RELEASE=ai-exporter-0.4.0/' "$STATE"
+  install_ok; expect "a second install warns too" grep -q "Change the folder in CloudPi" <<< "$OUT"
+}
+
+t_an_unknown_org_id_option_is_refused() {
+  run install --release ai-exporter-1.0.0 --org-id 44
+  expect "refused" [ "$CODE" -ne 0 ] && expect "names it" grep -q -- "--org-id" <<< "$OUT"
 }
 
 TESTS="${TESTS:-$(declare -F | awk '{print $3}' | grep '^t_')}"   # TESTS="t_one t_two" runs only those
