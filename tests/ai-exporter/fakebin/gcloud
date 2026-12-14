@@ -6,7 +6,7 @@ echo "gcloud $*" >> "$FAKE_GCLOUD_LOG"
 args="$*"
 D="$FAKE_GCLOUD_DIR"
 arg_after() { local want="$1"; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { echo "${2:-}"; return; }; shift; done; }
-RUNS="gs://cloudpi-ai-exporter-focus-acme-billing/ai-billing/_runs"
+RUNS="gs://acme-billing-files/ai-billing/_runs"
 
 case "$args" in
   *"add-iam-policy-binding"*)
@@ -26,14 +26,17 @@ case "$args" in
   "iam service-accounts delete"*) rm -f "$D/sa-$4" ;;
   "storage buckets describe"*)   # the bucket file holds its managed-by label
     [ -f "$D/bucket-${4#gs://}" ] || exit 1
-    if [[ "$args" == *labels.managed-by* ]]; then cat "$D/bucket-${4#gs://}"; else echo "${4#gs://}"; fi ;;
+    if [[ "$args" == *labels.managed-by* ]]; then cat "$D/bucket-${4#gs://}"
+    elif [[ "$args" == *uniform_bucket_level_access* ]]; then [ -f "$D/not-uniform" ] && echo False || echo True; else echo "${4#gs://}"; fi ;;
   "storage buckets create"*) label="$(arg_after --labels "$@")"; echo "${label#managed-by=}" > "$D/bucket-${4#gs://}" ;;
   "storage buckets update"*) cp "$(arg_after --lifecycle-file "$@")" "$D/lifecycle.json" ;;
-  "storage buckets add-iam-policy-binding"*) echo "$(arg_after --member "$@") $(arg_after --role "$@")" >> "$D/bucket-iam" ;;
+  "storage buckets add-iam-policy-binding"*)
+    cond="$(arg_after --condition-from-file "$@")"; [ -z "$cond" ] || cp "$cond" "$D/condition.json"
+    echo "$(arg_after --member "$@") $(arg_after --role "$@")" >> "$D/bucket-iam" ;;
   "storage buckets remove-iam-policy-binding"*) : ;;
   "storage rm"*) rm -f "$D"/bucket-* ;;
   "storage ls "*"_runs/ "*) [ -f "$D/no-runs" ] || printf '%s\n' "$RUNS/20261121T060000Z-aaaa/" "$RUNS/20261122T060012Z-3f9a1c2e/" ;;
-  "storage ls "*) printf '%s\n' "$RUNS/20261122T060012Z-3f9a1c2e/anthropic-2026-11.json" "$RUNS/20261122T060012Z-3f9a1c2e/openai-2026-11.json" ;;
+  "storage ls "*) [ ! -f "$D/no-files" ] || exit 1; printf '%s\n' "$RUNS/20261122T060012Z-3f9a1c2e/anthropic-2026-11.json" "$RUNS/20261122T060012Z-3f9a1c2e/openai-2026-11.json" ;;
   "storage cat "*"anthropic"*) echo '{"status": "failed", "provider": "anthropic", "month": "2026-11"}' ;;
   "storage cat "*) echo '{"status": "ok", "provider": "openai", "month": "2026-11"}' ;;
   "secrets describe"*) [ -f "$D/secret-$3" ] || exit 1
