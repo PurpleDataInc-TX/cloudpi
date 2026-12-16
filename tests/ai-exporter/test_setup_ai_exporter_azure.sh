@@ -779,6 +779,11 @@ t_an_unknown_org_id_option_is_refused() {
   expect "refused" [ "$CODE" -ne 0 ] && expect "names it" grep -q -- "--org-id" <<< "$OUT"
 }
 
+t_bedrock_is_only_in_the_aws_edition() {
+  install_ok --providers bedrock
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says where" grep -q "AWS edition" <<< "$OUT"
+}
+
 TESTS="${TESTS:-$(declare -F | awk '{print $3}' | grep '^t_')}"   # TESTS="t_one t_two" runs only those
 for t in $TESTS; do
   if ( setup_env; "$t" ); then PASS=$((PASS + 1)); echo "ok   $t"; else FAIL=$((FAIL + 1)); FAILED+=("$t"); echo "FAIL $t"; fi

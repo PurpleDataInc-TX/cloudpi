@@ -848,6 +848,7 @@ warn_new_folder() {  # warn_new_folder <release before>: the files move, and Clo
 cmd_install() {
     local before=""; [ ! -f "$STATE_FILE" ] || before="$(state_get RELEASE)"
     [ -n "$RELEASE" ] || usage_error "--release <tag> is required"
+    [[ ",$PROVIDERS," != *",bedrock,"* ]] || usage_error "bedrock is split by the AWS edition only (setup-ai-exporter.sh): its bill is in the AWS CUR"
     [[ "$PROVIDERS" =~ ^(anthropic|openai)(,(anthropic|openai))?$ ]] || usage_error "--providers must be anthropic, openai or anthropic,openai (got '$PROVIDERS')"
     check_value --backfill-months "$BACKFILL" '^([0-9]|[1-9][0-9]|1[01][0-9]|120)$' "a whole number from 0 to 120"
     check_value --requester-mode "$REQUESTER_MODE" '^(full|hashed)$' "full or hashed"

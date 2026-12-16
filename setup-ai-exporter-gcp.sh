@@ -856,6 +856,7 @@ cmd_install() {
     [ -n "$RELEASE" ] || usage_error "--release <tag> is required"
     [ -n "$REGION" ] || usage_error "--region <region> is required, for example us-central1"
     check_value --region "$REGION" '^[a-z]+-[a-z]+[0-9]+$' "a Cloud Run region, for example us-central1"
+    [[ ",$PROVIDERS," != *",bedrock,"* ]] || usage_error "bedrock is split by the AWS edition only (setup-ai-exporter.sh): its bill is in the AWS CUR"
     [[ "$PROVIDERS" =~ ^(anthropic|openai)(,(anthropic|openai))?$ ]] || usage_error "--providers must be anthropic, openai or anthropic,openai (got '$PROVIDERS')"
     check_value --backfill-months "$BACKFILL" '^([0-9]|[1-9][0-9]|1[01][0-9]|120)$' "a whole number from 0 to 120"
     check_value --requester-mode "$REQUESTER_MODE" '^(full|hashed)$' "full or hashed"
