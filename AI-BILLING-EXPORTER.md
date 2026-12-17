@@ -1,8 +1,13 @@
 # AI billing exporter
 
-The AI billing exporter collects your **Anthropic (Claude)** and **OpenAI** cost and usage every day, converts it to
-**FOCUS 1.5** (the FinOps standard bill format) and writes it to **your own S3 bucket**, in your AWS account.
-It runs as one AWS Lambda; your admin keys stay in your account's Secrets Manager.
+The AI billing exporter collects your **Anthropic (Claude)**, **OpenAI** and (on AWS, from release 0.6.0) **Amazon
+Bedrock** cost and usage every day, converts it to **FOCUS 1.5** (the FinOps standard bill format) and writes it to
+**your own S3 bucket**, in your AWS account. It runs as one AWS Lambda; your admin keys stay in your account's Secrets
+Manager. It reads only cost and token counts, never prompts or answers.
+
+Optionally it splits each bill line **per team, person or agent**, from your LLM gateway's logs (LiteLLM, Langfuse,
+any other through a simple usage record) or, for Bedrock, from Bedrock's own invocation logs. The bill stays the
+truth: the split never changes the total.
 
 On **Azure**, the same exporter runs as an Azure Function: see [Install on Azure](#install-on-azure) below. On **GCP**,
 it runs as a Cloud Run job: see [Install on GCP](#install-on-gcp).
@@ -13,17 +18,20 @@ it runs as a Cloud Run job: see [Install on GCP](#install-on-gcp).
 |---|---|
 | Claude | An **Anthropic Admin API key** (`sk-ant-admin...`): Claude Console → Settings → Admin keys. Only organization admins can create one |
 | OpenAI | An **OpenAI Admin key** (`sk-admin-...`): OpenAI platform → Settings → Organization → Admin keys |
+| Amazon Bedrock | No key: a **Bedrock-only CUR 2.0 export** you create once, and optionally Bedrock's invocation logging (see [Amazon Bedrock](#amazon-bedrock-aws-only)). Release 0.6.0 or later |
 | AWS | The AWS CLI signed in to the account that will host the exporter, with rights to create CloudFormation stacks, IAM roles, Lambda, Secrets Manager, SSM, EventBridge and CloudWatch resources. **No right to create buckets is needed** |
 | A bucket | An existing S3 bucket in the same account and region. You need to be able to upload to it (the Lambda's code goes to its `ai-exporter/` folder) |
 | This machine | `bash`, `curl` and `sha256sum` (or `shasum`) |
 
-You can turn on one provider or both.
+Turn on any of them with `--providers` (`anthropic`, `openai`, `aws-bedrock`; default `anthropic,openai`).
 
 ## Install
 
 ```bash
-./setup-ai-exporter.sh install --release ai-exporter-0.5.0 --bucket <your bucket>
+./setup-ai-exporter.sh install --release ai-exporter-<version> --bucket <your bucket>
 ```
+
+Use the newest release (`ai-exporter-0.6.0` or later for Bedrock).
 
 To let CloudPi read the files, add the two values from CloudPi's AI cost export onboarding screen:
 `--cloudpi-account-id <id> --cloudpi-external-id <id>`. The install ends by printing what to enter on that screen: the
@@ -65,10 +73,10 @@ own `--stack` name).
 | Resource | Purpose |
 |---|---|
 | Lambda `cloudpi-ai-exporter-exporter` | Does the work, once a day at 06:00 UTC (`--schedule` to change) |
-| Secrets `cloudpi-ai-exporter/anthropic`, `/openai` | The admin keys |
+| Secrets `cloudpi-ai-exporter/anthropic`, `/openai` | The admin keys (Bedrock needs none) |
 | SSM parameter `/cloudpi-ai-exporter/config` | The settings |
 | CloudWatch alarm (+ e-mail if given) | Fires when a run fails |
-| IAM roles | The Lambda's role (only what it needs); optionally CloudPi's read-only role |
+| IAM roles | The Lambda's role (only what it needs: with Bedrock on, also read-only access to your export folder, `bedrock:GetInferenceProfile` and Logs Insights on the log groups you add); optionally CloudPi's read-only role |
 
 ## How a run works
 
@@ -98,6 +106,7 @@ s3://<your bucket>/ai-billing/
       part-<assemblyId>.parquet  all FOCUS 1.5 rows of the month (a new name each time the month is rewritten)
       manifest.json              written last: it names the month's one parquet file; read the month through it
   source=ai_focus/provider=openai/...
+  source=ai_focus/provider=aws-bedrock/...   Amazon Bedrock (see Amazon Bedrock below)
   _state/<provider>/months/<YYYY-MM>.json    each month's result
   _runs/<run id>/<provider>-<YYYY-MM>.json   what each run did
 ```
@@ -221,7 +230,7 @@ connections bill **directly** to OpenAI or Anthropic. A connection you don't lis
 proxy) is another bill and is never split:
 
 ```
-./setup-ai-exporter.sh add-gateway-source --logs s3://acme-langfuse-export/cloudpi-export/<project id> \
+./setup-ai-exporter.sh add-gateway-source --type langfuse --logs s3://acme-langfuse-export/cloudpi-export/<project id> \
     --connection openai-acme=openai --connection anthropic-acme=anthropic
 ```
 
@@ -298,9 +307,10 @@ how many are refused, with the reason and the file and line of each (never the r
 with Python 3.12: the exporter's package is in the release's GCP file (`ai-exporter-gcp-<version>.tar.gz`):
 
 ```bash
-tar -xzf ai-exporter-gcp-0.4.0.tar.gz cloudpi_deploy_ai-0.4.0-py3-none-any.whl
+VERSION=0.6.0                             # the release you downloaded
+tar -xzf ai-exporter-gcp-$VERSION.tar.gz cloudpi_deploy_ai-$VERSION-py3-none-any.whl
 python -m venv check-env                  # on Windows use check-env\Scripts\ instead of check-env/bin/
-check-env/bin/pip install cloudpi_deploy_ai-0.4.0-py3-none-any.whl
+check-env/bin/pip install cloudpi_deploy_ai-$VERSION-py3-none-any.whl
 check-env/bin/python -m ai_billing_exporter.gateway.kinds.cloudpi_record.check ./sample-day-folder
 ```
 
@@ -313,6 +323,141 @@ check-env/bin/python -m ai_billing_exporter.gateway.kinds.cloudpi_record.check .
 
 It ends with 0 when every record is accepted, 1 when some are refused, 2 when nothing could be read.
 
+## Amazon Bedrock (AWS only)
+
+From release **0.6.0** the exporter also writes your **Amazon Bedrock** cost, and can split it per team, person and
+agent. It needs no key: the cost comes from **your own AWS bill**, and the split from **Bedrock's own invocation
+logs**. The exporter only reads both.
+
+```
+ apps ─► Bedrock (Converse API + requestMetadata) ─► AWS bill ─► Bedrock-only CUR 2.0 export (your bucket) ─┐
+            └─► invocation logs in CloudWatch (tokens, caller, metadata; text delivery off) ────────────────┴─► exporter
+```
+
+You set up three things once: a Bedrock-only bill export (step 1), invocation logging (step 2) and, in your apps, a
+little metadata per call (step 3). The exporter never creates or changes any of them.
+
+**1. A Bedrock-only bill export.** AWS **Data Exports** writes your bill (CUR 2.0) to S3 daily, and an SQL query
+chooses its columns and rows. This one keeps **only the Bedrock lines**, so the exporter never sees the rest of your
+bill. The console can't set the `WHERE` part or the caller option, so use the CLI:
+
+```bash
+ACCOUNT=$(aws sts get-caller-identity --query Account --output text | tr -d '\r')
+EXPORTBUCKET=acme-bedrock-export-$ACCOUNT; EXPORTPREFIX=bedrock; EXPORTNAME=cloudpi-bedrock-export
+
+# a private bucket that only AWS Data Exports (for your account) may write to
+aws s3api create-bucket --bucket $EXPORTBUCKET --region us-east-1
+aws s3api put-public-access-block --bucket $EXPORTBUCKET --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+cat > export-bucket-policy.json <<EOF
+{"Version":"2012-10-17","Statement":[{"Sid":"EnableAWSDataExportsToWriteToS3AndCheckPolicy","Effect":"Allow",
+ "Principal":{"Service":["bcm-data-exports.amazonaws.com","billingreports.amazonaws.com"]},
+ "Action":["s3:PutObject","s3:GetBucketPolicy"],
+ "Resource":["arn:aws:s3:::$EXPORTBUCKET","arn:aws:s3:::$EXPORTBUCKET/*"],
+ "Condition":{"StringLike":{"aws:SourceAccount":"$ACCOUNT",
+   "aws:SourceArn":["arn:aws:cur:us-east-1:$ACCOUNT:definition/*","arn:aws:bcm-data-exports:us-east-1:$ACCOUNT:export/*"]}}}]}
+EOF
+aws s3api put-bucket-policy --bucket $EXPORTBUCKET --policy file://export-bucket-policy.json
+
+# the export: only Bedrock lines, with who called (INCLUDE_IAM_PRINCIPAL_DATA)
+cat > bedrock-export.json <<EOF
+{"Name": "$EXPORTNAME", "Description": "Bedrock-only CUR 2.0 for the CloudPi AI billing exporter",
+ "DataQuery": {
+  "QueryStatement": "SELECT bill_billing_period_start_date, bill_payer_account_id, bill_billing_entity, line_item_usage_start_date, line_item_usage_account_id, line_item_iam_principal, line_item_product_code, product_servicecode, line_item_usage_type, line_item_operation, line_item_resource_id, line_item_line_item_type, line_item_usage_amount, line_item_unblended_cost, line_item_net_unblended_cost, line_item_currency_code, pricing_public_on_demand_cost, product_region_code, product, resource_tags FROM COST_AND_USAGE_REPORT WHERE line_item_product_code = 'AmazonBedrock' OR bill_billing_entity = 'AWS Marketplace'",
+  "TableConfigurations": {"COST_AND_USAGE_REPORT": {"TIME_GRANULARITY": "DAILY", "INCLUDE_RESOURCES": "TRUE",
+    "INCLUDE_IAM_PRINCIPAL_DATA": "TRUE", "INCLUDE_MANUAL_DISCOUNT_COMPATIBILITY": "FALSE", "INCLUDE_SPLIT_COST_ALLOCATION_DATA": "FALSE"}}},
+ "DestinationConfigurations": {"S3Destination": {"S3Bucket": "$EXPORTBUCKET", "S3Prefix": "$EXPORTPREFIX", "S3Region": "us-east-1",
+   "S3OutputConfigurations": {"OutputType": "CUSTOM", "Format": "PARQUET", "Compression": "PARQUET", "Overwrite": "OVERWRITE_REPORT"}}},
+ "RefreshCadence": {"Frequency": "SYNCHRONOUS"}}
+EOF
+aws bcm-data-exports create-export --region us-east-1 --export file://bedrock-export.json
+aws bcm-data-exports list-exports --region us-east-1 --query "Exports[?ExportName=='$EXPORTNAME'].ExportStatus.StatusCode" --output text   # HEALTHY
+```
+
+What the query does:
+
+| Part | Why |
+|---|---|
+| `SELECT …` | only what the exporter needs: day, account, **who called** (`line_item_iam_principal`), model (`line_item_resource_id`, `line_item_usage_type`), tokens (`line_item_usage_amount`, in thousands), cost (unblended and net), region and your cost-allocation tags |
+| `WHERE line_item_product_code = 'AmazonBedrock'` | the Bedrock lines (Amazon, Meta, Mistral and other models) |
+| `OR bill_billing_entity = 'AWS Marketplace'` | models AWS bills through the Marketplace (for example Claude); the exporter keeps only the Bedrock ones |
+| `INCLUDE_IAM_PRINCIPAL_DATA`, `INCLUDE_RESOURCES` | add the caller and the model to each line |
+
+AWS writes the first files **8 to 24 hours** later, then about daily, from the current month on, to
+`s3://<bucket>/<prefix>/<export name>/metadata/BILLING_PERIOD=YYYY-MM/` and `.../data/...`. For earlier months, ask
+AWS Support to backfill the export. Already have a full CUR 2.0 export (with `INCLUDE_IAM_PRINCIPAL_DATA`)? The
+exporter can read that instead (`--aws-bedrock-full-cur`), but the Bedrock-only export is smaller and shows it nothing
+else.
+
+**2. Invocation logging, with prompt text off.** In **every region your apps call Bedrock from**: create the log group
+and keep it 14 to 30 days (the exporter keeps each finished day's totals itself):
+
+```bash
+MSYS_NO_PATHCONV=1 aws logs create-log-group --log-group-name /aws/bedrock/invocations --region us-east-1
+MSYS_NO_PATHCONV=1 aws logs put-retention-policy --log-group-name /aws/bedrock/invocations --retention-in-days 30 --region us-east-1
+```
+
+(`MSYS_NO_PATHCONV=1` only matters in Git Bash on Windows, which would otherwise turn `/aws/...` into a Windows path.)
+Then Bedrock console → **Settings** → **Model invocation logging** → on, with **all data types off** (text, image,
+embedding, video), destination **CloudWatch Logs only**, log group `/aws/bedrock/invocations`, service role **Create
+and use a new role**. The logs then hold the time, caller, model, token counts and the call's metadata, and **no
+prompt or answer**. Check with `aws bedrock get-model-invocation-logging-configuration --region us-east-1`
+(`"textDataDeliveryEnabled": false`). CloudWatch charges for ingestion (about $0.50 per GB in us-east-1; a record is
+about 1-2 KB with text off) and for the exporter's daily queries (about $0.005 per GB scanned).
+
+**3. Metadata in your apps.** Without it, Bedrock cost is still split **per caller** (each IAM user or role). For team,
+person or agent, add `requestMetadata` to each **Converse** call (`converse` / `converse_stream`; `InvokeModel` doesn't
+take it):
+
+```python
+bedrock = boto3.client("bedrock-runtime", region_name="us-east-1")
+bedrock.converse(modelId="us.amazon.nova-lite-v1:0", messages=[{"role": "user", "content": [{"text": "Hello"}]}],
+                 requestMetadata={"team": "platform", "user": "asha", "agent": "support-bot"})
+```
+
+AWS's limits: up to 16 pairs; keys and values up to 256 characters, from letters, digits, spaces and
+`: _ @ $ # = / + , . -`. Request, trace, session and run ids are per call, not per team: the exporter refuses them as
+split keys.
+
+**4. Install, and connect the logs.** List **every** provider you use (running `install` again on a stack updates it,
+and asks again for the admin keys):
+
+```bash
+./setup-ai-exporter.sh install --release ai-exporter-0.6.0 --bucket <your bucket> \
+    --providers anthropic,openai,aws-bedrock --aws-bedrock-cur s3://$EXPORTBUCKET/$EXPORTPREFIX/$EXPORTNAME
+MSYS_NO_PATHCONV=1 ./setup-ai-exporter.sh add-gateway-source \
+    --aws-bedrock-logs cloudwatch:/aws/bedrock/invocations --regions us-east-1
+```
+
+| Option | Meaning |
+|---|---|
+| `--providers …,aws-bedrock` | turns Bedrock on (`--providers aws-bedrock` alone asks for no key) |
+| `--aws-bedrock-cur s3://<bucket>/<prefix>/<export name>` | where the export is; before its first delivery the script only warns |
+| `--aws-bedrock-full-cur` | that location is your full CUR 2.0 export |
+| `--aws-bedrock-billing-account <account id>` | optional check: the export's bill must be of this AWS account |
+| `--aws-bedrock-logs cloudwatch:<log group> --regions <list>` | the log group, in every region listed (or `s3://<bucket>/<prefix>` for logs delivered to S3) |
+| `--slice-keys <keys>` | the `requestMetadata` keys to split by (default `team,user,project,agent`) |
+| `--aws-bedrock-accounts <ids>` | only these AWS accounts' calls (default: all in the logs) |
+
+The stack gets **read-only** access to the export folder, `bedrock:GetInferenceProfile`, and Logs Insights queries on
+the listed log groups only. A Bedrock log source needs no `add-account-map` (its logs name the account), and
+`set-gateway-source` keeps whatever you don't give again.
+
+**What you get** in `ai-billing/source=ai_focus/provider=aws-bedrock/`: every Bedrock line of the month, so the
+month's total equals the Bedrock cost on your bill. Token lines are split by the logs, per caller: one row per
+metadata slice (`AllocatedResourceId` such as `agent=support-bot;team=platform;user=asha`), plus one row for that
+caller's calls without logs or metadata. Other lines (provisioned throughput, guardrails, knowledge bases, credits,
+tax) are written as billed. `PrincipalId` is the caller (an assumed role shows as its role), `ServiceProviderName` is
+`AWS`, `x_Provider` is `aws-bedrock`, and your cost-allocation tags are in `Tags`. The month's `manifest.json` also has
+`billing_account`, `accounts`, `source_total` (the bill's Bedrock cost per AWS account), `bill_as_of` (when AWS
+delivered the export) and `coverage` (the days with logs). The run log's `gateway` block shows, per day, the tokens
+billed, the tokens logged and their ratio.
+
+**Months the export doesn't cover** (before it was created, or a new month on its 1st before AWS delivers it) are
+written **empty, with a warning** ("the export starts at …", "not delivered yet"); the run is still `ok`. A wrong
+location fails the month ("no manifest for …"). Bedrock calls made **through LiteLLM**, or in a region without logging,
+stay with their caller, unsplit. Bedrock is AWS only: the Azure and GCP scripts refuse `aws-bedrock`.
+
 ## Day to day
 
 | Task | Command |
@@ -321,7 +466,7 @@ It ends with 0 when every record is accepted, 1 when some are refused, 2 when no
 | Run now instead of waiting | `./setup-ai-exporter.sh run-now` |
 | New admin key (rotation) | `./setup-ai-exporter.sh set-key anthropic` (or `openai`) |
 | Gateway sources | `add-gateway-source`, `set-gateway-source`, `remove-gateway-source`, `add-account-map`, `list-gateway-sources` (all take `--dry-run`) |
-| Move to a new release | `./setup-ai-exporter.sh upgrade ai-exporter-0.4.1` (settings and keys stay) |
+| Move to a new release | `./setup-ai-exporter.sh upgrade ai-exporter-<version>` (settings and keys stay) |
 | Remove | `./setup-ai-exporter.sh uninstall` (your bucket and its files stay; `--delete-data` works only for a bucket an older release created) |
 
 ### Upgrading from a release before 0.5.0
@@ -357,7 +502,7 @@ subscription (Data Lake Gen2, that is with the hierarchical namespace on). The r
 must offer Flex Consumption: `az functionapp list-flexconsumption-locations` lists them.
 
 ```bash
-./setup-ai-exporter-azure.sh install --release ai-exporter-0.5.0 --location eastus \
+./setup-ai-exporter-azure.sh install --release ai-exporter-<version> --location eastus \
     --container https://<account>.blob.core.windows.net/<container> \
     --cloudpi-principal-id <object id of CloudPi's service principal>
 ```
@@ -422,7 +567,7 @@ and billing turned on
 (the install enables the Cloud Run, Cloud Build, Artifact Registry, Scheduler, Secret Manager and Monitoring APIs).
 
 ```bash
-./setup-ai-exporter-gcp.sh install --release ai-exporter-0.5.0 --region us-central1 --bucket <your bucket> \
+./setup-ai-exporter-gcp.sh install --release ai-exporter-<version> --region us-central1 --bucket <your bucket> \
     --cloudpi-service-account <CloudPi's reader service account e-mail>
 ```
 
@@ -481,6 +626,12 @@ A Langfuse export in GCS works the same way: `--logs gs://<bucket>/<export prefi
 | `has a storage account of its own` (Azure) | The stack was installed by an older release and keeps its account: use `--stack <another name>` for a new install |
 | `no --alarm-email` warning during install | Failed runs raise a CloudWatch alarm that tells nobody: pass `--alarm-email <address>` |
 | `the Azure CLI is version ...; 2.64.0 or newer is needed` | Update the Azure CLI: `az upgrade` |
+| `aws-bedrock: no manifest for <month>` | The `--aws-bedrock-cur` location is wrong, or the export never delivered: it must be `s3://<bucket>/<prefix>/<export name>` (the folder holding `metadata/`) |
+| `the export starts at <month>, so <month> has no Bedrock bill here` | Normal for months before the export was created; the month is written empty. Ask AWS Support to backfill the export if you need them |
+| `<month> is not delivered yet` (Bedrock) | Normal on the first day of a month: AWS delivers within 24 hours, and the next run reads it |
+| A Bedrock day has `coverage` 0 | No invocation logs for it (logging was off, or the calls were in a region not in `--regions`): its cost stays with its caller, unsplit |
+| The Bedrock log source fails with access denied | The log group or region isn't the one added: `set-gateway-source --aws-bedrock-logs cloudwatch:<group> --regions <list>` |
+| `aws-bedrock` refused by the Azure or GCP script | Bedrock is AWS only: install it with `setup-ai-exporter.sh` |
 | `waiting for the Key Vault permission to take effect` (Azure) | Normal on a new install: the new role reaches Key Vault within a few minutes |
 | `the build account's new role is not active yet ... trying again` (GCP) | Normal on a new install: Google applies a new role within a few minutes, and the installer waits for it |
 | `the image build failed: see Cloud Build's history` (GCP) | The job's image is built by the stack's own account `<stack>-build@<project>.iam.gserviceaccount.com` with `roles/cloudbuild.builds.builder`. Cloud Build's own error is printed above the message; check billing is on and that no organization policy blocks Cloud Build, then run the same command again (a failed install can be run again) |

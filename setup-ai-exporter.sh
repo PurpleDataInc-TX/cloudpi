@@ -81,11 +81,11 @@ Install options
   --providers <list>           any of anthropic, openai, aws-bedrock, comma-separated (default anthropic,openai)
   --aws-bedrock-cur s3://<bucket>/<prefix>/<export name>
                                with aws-bedrock: REQUIRED (asked for if left out). Your Bedrock-only CUR 2.0 data export,
-                               which you create in the Billing console (see AI-BILLING-EXPORTER.md); the exporter only
+                               which you create once with the AWS CLI (see AI-BILLING-EXPORTER.md); the exporter only
                                reads it. The script never creates or changes an export
   --aws-bedrock-full-cur       with aws-bedrock: the location is your whole CUR 2.0 export, not a Bedrock-only one
   --aws-bedrock-billing-account <id>
-                               with aws-bedrock: the payer account the export must be of (optional; a check)
+                               with aws-bedrock: the AWS account whose bill the export is (optional; a check)
   --region <region>            AWS region (default: AWS_REGION or the AWS CLI's region)
   --stack <name>               CloudFormation stack name (default cloudpi-ai-exporter)
   --backfill-months <n>        whole months before this one to collect once (default 2: 3 months with this one)
@@ -884,7 +884,7 @@ check_providers() {  # --providers: one or more of anthropic, openai, aws-bedroc
         fi
     fi
     if [ -z "$BEDROCK_CUR" ]; then
-        [ -t 0 ] || usage_error "--aws-bedrock-cur s3://<bucket>/<prefix>/<export name> is required with aws-bedrock: the S3 location of your Bedrock-only data export (create it in the Billing console first; see AI-BILLING-EXPORTER.md)"
+        [ -t 0 ] || usage_error "--aws-bedrock-cur s3://<bucket>/<prefix>/<export name> is required with aws-bedrock: the S3 location of your Bedrock-only data export (create it first with the AWS CLI; see AI-BILLING-EXPORTER.md, Amazon Bedrock)"
         read -r -p "S3 location of your Bedrock-only data export (s3://<bucket>/<prefix>/<export name>): " BEDROCK_CUR
     fi
     [[ "$BEDROCK_CUR" =~ ^s3://([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])/([A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*)/*$ ]] \
