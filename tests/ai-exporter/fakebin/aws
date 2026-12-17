@@ -38,7 +38,7 @@ case "$args" in
       *"Parameters[].ParameterKey"*)
         printf 'CodeBucket\tCodeKey\tEnableAnthropic\tEnableOpenAI\tCloudPiExternalId'
         [ -f "$FAKE_AWS_DIR/no-gateway-params" ] || printf '\tGatewaySources\tGatewayAccountMap\tGatewayLogBucketArns\tGatewayLogObjectArns\tGatewayLogPrefixes\tGatewayKmsKeyArns'
-        [ -f "$FAKE_AWS_DIR/no-gateway-params" ] || [ -f "$FAKE_AWS_DIR/no-bedrock-params" ] || printf '\tBedrockLogGroupArns'
+        [ -f "$FAKE_AWS_DIR/no-gateway-params" ] || [ -f "$FAKE_AWS_DIR/no-bedrock-params" ] || printf '\tAwsBedrockLogGroupArns'
         echo ;;
       *"'CodeBucket'"*) cat "$FAKE_AWS_DIR/own-bucket" 2>/dev/null || echo "cloudpi-ai-exporter-code-123456789012-us-east-1" ;;
       *"'OutputPrefix'"*) cat "$FAKE_AWS_DIR/prefix" 2>/dev/null || echo "ai-billing" ;;

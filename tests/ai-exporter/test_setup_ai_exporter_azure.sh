@@ -780,7 +780,7 @@ t_an_unknown_org_id_option_is_refused() {
 }
 
 t_bedrock_is_only_in_the_aws_edition() {
-  install_ok --providers bedrock
+  install_ok --providers aws-bedrock
   expect "refused" [ "$CODE" -ne 0 ] && expect "says where" grep -q "AWS edition" <<< "$OUT"
 }
 
