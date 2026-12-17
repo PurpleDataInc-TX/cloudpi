@@ -787,7 +787,7 @@ t_bad_bedrock_log_sources_are_refused_before_anything_changes() {
 
 t_bedrock_logs_need_bedrock_installed() {
   install_ok && add_bedrock_cw
-  expect "refused" [ "$CODE" -ne 0 ] && expect "says how" grep -q -- "--providers .*aws-bedrock" <<< "$OUT" &&
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says how" grep -q -- "--providers <yours>,aws-bedrock " <<< "$OUT" &&
   expect "nothing updated" [ ! -f "$FAKE_AWS_DIR/update-params.json" ]
 }
 
@@ -810,6 +810,82 @@ t_remove_a_bedrock_log_source() {
 t_bedrock_needs_no_account_map() {
   bedrock_install && add_bedrock_cw && run add-account-map --source aws-bedrock --provider aws-bedrock --account 111122223333 --model-id x
   expect "refused" [ "$CODE" -ne 0 ] && expect "says why" grep -q "needs no account map" <<< "$OUT"
+}
+
+# ---------- review 2026-12-17: Bedrock sources ----------
+
+t_setting_a_bedrock_source_keeps_its_scope_keys_and_regions() {
+  bedrock_install && run add-gateway-source --name br-a --aws-bedrock-logs cloudwatch:/aws/bedrock/invocations \
+    --regions us-east-1 --aws-bedrock-accounts 111122223333 --slice-keys team
+  run set-gateway-source --name br-a --aws-bedrock-logs cloudwatch:/aws/bedrock/invocations --regions us-east-1,us-west-2
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "scope kept" up_has '\"scope\":{\"aws-bedrock\":{\"accounts\":[\"111122223333\"]}}' &&
+  expect "keys kept" up_has '\"split_keys\":[\"team\"]' &&
+  expect "regions changed" up_has '\"regions\":[\"us-east-1\",\"us-west-2\"]' &&
+  run set-gateway-source --name br-a --slice-keys team,agent
+  expect "set without the location ($OUT)" [ "$CODE" -eq 0 ] &&
+  expect "location kept" up_has '\"log_group\":\"/aws/bedrock/invocations\"' &&
+  expect "regions kept" up_has '\"regions\":[\"us-east-1\",\"us-west-2\"]' &&
+  expect "scope still kept" up_has '\"scope\":{\"aws-bedrock\":{\"accounts\":[\"111122223333\"]}}' &&
+  expect "new keys" up_has '\"split_keys\":[\"team\",\"agent\"]'
+}
+
+t_setting_bedrock_logs_never_replaces_another_kind_of_source() {
+  install_ok --providers anthropic,openai,aws-bedrock --aws-bedrock-cur s3://acme-cur/exports/cloudpi-bedrock-cur &&
+  run add-gateway-source --logs s3://acme-logs/gateway-logs/
+  local before; before="$(cat "$FAKE_AWS_DIR/update-params.json")"
+  run set-gateway-source --aws-bedrock-logs cloudwatch:/aws/bedrock/invocations --regions us-east-1
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says why" grep -q "not a Bedrock source" <<< "$OUT" &&
+  expect "nothing updated" [ "$(cat "$FAKE_AWS_DIR/update-params.json")" = "$before" ] &&
+  expect "litellm kept" grep -q '^GW_SOURCE_litellm=' "$AI_EXPORTER_STATE"
+}
+
+t_no_account_map_for_a_bedrock_source_of_any_provider() {
+  install_ok --providers anthropic,openai,aws-bedrock --aws-bedrock-cur s3://acme-cur/exports/cloudpi-bedrock-cur &&
+  add_bedrock_cw && run add-account-map --source aws-bedrock --provider openai --account proj_1 --model-id x
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says why" grep -q "needs no account map" <<< "$OUT" &&
+  expect "no map saved" ! grep -q '^GW_MAP=' "$AI_EXPORTER_STATE"
+}
+
+t_bedrock_split_keys_are_never_request_trace_or_session_ids() {
+  bedrock_install
+  local k
+  for k in run_id trace_id session_id request_id span_id call_id litellm_call_id Run_ID; do
+    add_bedrock_cw --slice-keys "agent,$k"
+    expect "refused $k" [ "$CODE" -ne 0 ] && expect "names the flag ($k)" grep -q -- "--slice-keys" <<< "$OUT" || return 1
+  done
+  expect "nothing updated" [ ! -f "$FAKE_AWS_DIR/update-params.json" ]
+}
+
+t_the_type_of_a_bedrock_source_is_aws_bedrock() {
+  bedrock_install && add_bedrock_cw --type aws-bedrock
+  expect "exit 0 ($OUT)" [ "$CODE" -eq 0 ] &&
+  run set-gateway-source --name aws-bedrock --type aws-bedrock --slice-keys team
+  expect "set with its type ($OUT)" [ "$CODE" -eq 0 ]
+}
+
+t_upgrading_a_bedrock_install_to_a_release_without_bedrock_is_refused() {
+  bedrock_install && make_release ai-exporter-0.9.0 0.9.0 "zip bytes of 0.9.0" "" && rm -f "$FAKE_AWS_LOG"
+  run upgrade ai-exporter-0.9.0
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says too old" grep -q "too old for Bedrock" <<< "$OUT" &&
+  expect "nothing deployed" ! log_has "cloudformation deploy"
+}
+
+t_bedrock_s3_logs_need_a_release_with_bedrock() {
+  bedrock_install && touch "$FAKE_AWS_DIR/no-bedrock-params"
+  run add-gateway-source --aws-bedrock-logs s3://acme-bedrock-logs/bedrock
+  expect "refused" [ "$CODE" -ne 0 ] && expect "says upgrade" grep -q "upgrade it first" <<< "$OUT" &&
+  expect "nothing updated" [ ! -f "$FAKE_AWS_DIR/update-params.json" ]
+}
+
+t_messages_name_the_aws_bedrock_provider() {
+  install_ok && add_bedrock_cw
+  expect "install hint" grep -q -- "--providers <yours>,aws-bedrock " <<< "$OUT" &&
+  install_ok --aws-bedrock-cur s3://acme-cur/exports/x
+  expect "add hint" grep -q "add aws-bedrock to --providers" <<< "$OUT" &&
+  run --help
+  expect "help has no bare bedrock provider" ! grep -qE "with bedrock:|,bedrock( |$)" <<< "$OUT" &&
+  expect "full-cur aligned" grep -qE "^  --aws-bedrock-full-cur +with aws-bedrock:" <<< "$OUT"
 }
 
 TESTS="${TESTS:-$(declare -F | awk '{print $3}' | grep '^t_')}"   # TESTS="t_one t_two" runs only those

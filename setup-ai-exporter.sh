@@ -83,7 +83,7 @@ Install options
                                with aws-bedrock: REQUIRED (asked for if left out). Your Bedrock-only CUR 2.0 data export,
                                which you create in the Billing console (see AI-BILLING-EXPORTER.md); the exporter only
                                reads it. The script never creates or changes an export
-  --aws-bedrock-full-cur           with bedrock: the location is your whole CUR 2.0 export, not a Bedrock-only one
+  --aws-bedrock-full-cur       with aws-bedrock: the location is your whole CUR 2.0 export, not a Bedrock-only one
   --aws-bedrock-billing-account <id>
                                with aws-bedrock: the payer account the export must be of (optional; a check)
   --region <region>            AWS region (default: AWS_REGION or the AWS CLI's region)
@@ -520,8 +520,9 @@ update_gateway_stack() {  # update_gateway_stack <state file>: change only the g
     local new; new="$(gw_stack_params "$file")"  # Key=Value lines (no associative arrays: macOS has bash 3.2)
     new_value() { printf '%s
 ' "$new" | sed -n "s/^$1=//p"; }
-    [ -z "$(new_value AwsBedrockLogGroupArns)" ] || [[ " $(echo $keys) " == *" AwsBedrockLogGroupArns "* ]] \
-        || die "the installed release cannot query Bedrock's CloudWatch logs: upgrade it first (./setup-ai-exporter.sh upgrade <a release with Bedrock support> --stack $STACK)"
+    { [ -z "$(new_value AwsBedrockLogGroupArns)" ] && ! grep -q '^GW_SOURCE_[^=]*={"name":"[^"]*","type":"aws-bedrock"' "$file"; } \
+        || [[ " $(echo $keys) " == *" AwsBedrockLogGroupArns "* ]] \
+        || die "the installed release cannot read Bedrock's logs: upgrade it first (./setup-ai-exporter.sh upgrade <a release with Bedrock support> --stack $STACK)"
     params_file="$(private_file ai-exporter-params)"
     {
         printf '['
@@ -576,13 +577,24 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
         GW_BUCKET="${BASH_REMATCH[1]}"; GW_PREFIX="${BASH_REMATCH[2]}"
     fi
     [ "$mode" = add ] || GW_NAME="${GW_NAME:-$(gw_only_name)}"
+    [ "$GW_TYPE" != bedrock ] || GW_TYPE=aws-bedrock   # the AWS service's own name, accepted too
+    local saved_type=""
+    [ "$mode" = add ] || [ -z "$GW_NAME" ] \
+        || saved_type="$(gw_get "$STATE_FILE" "GW_SOURCE_$GW_NAME" | sed -n 's/^{"name":"[^"]*","type":"\([^"]*\)".*/\1/p')"
+    if [ "$saved_type" = aws-bedrock ] && [ -z "$GW_BEDROCK_LOGS" ]; then   # set: the logs stay where they are
+        local saved_group; saved_group="$(gw_get "$STATE_FILE" "GW_LOGGROUP_$GW_NAME")"
+        if [ -n "$saved_group" ]; then GW_BEDROCK_LOGS="cloudwatch:$saved_group"
+        else GW_BEDROCK_LOGS="s3://$(gw_get "$STATE_FILE" "GW_BUCKET_$GW_NAME")/$(gw_get "$STATE_FILE" "GW_PREFIX_$GW_NAME")"; fi
+    fi
     if [ -n "$GW_BEDROCK_LOGS" ]; then
-        [ -z "$GW_TYPE" ] || [ "$GW_TYPE" = bedrock ] || usage_error "--aws-bedrock-logs is a bedrock source: leave out --type $GW_TYPE (or give --type bedrock)"
+        [ -z "$saved_type" ] || [ "$saved_type" = aws-bedrock ] \
+            || die "the gateway source $GW_NAME is a $saved_type source, not a Bedrock source: give --name <its name> to change a Bedrock source, or add-gateway-source to add one"
+        [ -z "$GW_TYPE" ] || [ "$GW_TYPE" = aws-bedrock ] || usage_error "--aws-bedrock-logs is an aws-bedrock source: leave out --type $GW_TYPE (or give --type aws-bedrock)"
         [ -z "$GW_LOGS$GW_BUCKET$GW_PREFIX" ] || usage_error "give --aws-bedrock-logs alone, not with --logs, --bucket or --prefix"
         gw_bedrock "$mode"; return
     fi
     [ -z "$GW_REGIONS$BR_ACCOUNTS" ] || usage_error "--regions and --aws-bedrock-accounts are for Bedrock logs (--aws-bedrock-logs)"
-    [ "$GW_TYPE" != bedrock ] || usage_error "--aws-bedrock-logs cloudwatch:<log group> or s3://<bucket>/<prefix> is required for a bedrock source"
+    [ "$GW_TYPE" != aws-bedrock ] || usage_error "--aws-bedrock-logs cloudwatch:<log group> or s3://<bucket>/<prefix> is required for an aws-bedrock source"
     if [ -z "$GW_TYPE" ]; then
         GW_TYPE="litellm"; [ -z "$GW_CONNECTIONS" ] || GW_TYPE="langfuse"
         [ "$mode" = add ] || [ -z "$GW_NAME" ] \
@@ -677,11 +689,24 @@ cmd_gateway_source() {  # add-gateway-source / set-gateway-source
     gw_commit "$new" "gateway source $GW_NAME $done_word" "$mode the gateway source $GW_NAME"
 }
 
+NEVER_KEYS="request_id,trace_id,session_id,span_id,call_id,run_id,litellm_call_id,litellm_trace_id,litellm_session_id"
+json_list_back() {  # json_list_back <source JSON> <key>: a saved ["a","b"] list as a,b (empty when absent)
+    printf '%s' "$1" | sed -n "s/.*\"$2\":\[\([^]]*\)\].*/\1/p" | tr -d '"'
+}
+
 partition() { case "$1" in us-gov-*) echo aws-us-gov ;; cn-*) echo aws-cn ;; *) echo aws ;; esac; }
 
 gw_bedrock() {  # gw_bedrock add|set: a source of Bedrock model invocation logs (PRD 147 bedrock-design §5.2, §5.8)
     local mode="$1" reader group="" regions_json="" keys_json="" rule="all" bucket="" prefix=""
-    provider_on aws-bedrock || die "these logs split the Bedrock bill, which this install does not read: run install again with --providers <yours>,bedrock --aws-bedrock-cur s3://<bucket>/<prefix>/<export name>"
+    provider_on aws-bedrock || die "these logs split the Bedrock bill, which this install does not read: run install again with --providers <yours>,aws-bedrock --aws-bedrock-cur s3://<bucket>/<prefix>/<export name>"
+    if [ "$mode" = set ] && [ -n "$GW_NAME" ]; then   # set: what is not given again stays as it is
+        local saved saved_rule; saved="$(gw_get "$STATE_FILE" "GW_SOURCE_$GW_NAME")"
+        saved_rule="$(gw_get "$STATE_FILE" "GW_SCOPE_${GW_NAME}_aws-bedrock")"
+        [ -n "$BR_ACCOUNTS" ] || [[ "$saved_rule" != acc:* ]] || BR_ACCOUNTS="${saved_rule#acc:}"
+        [ -n "$GW_SLICE_KEYS" ] || GW_SLICE_KEYS="$(json_list_back "$saved" split_keys)"
+        [ -n "$GW_REGIONS" ] || GW_REGIONS="$(json_list_back "$saved" regions)"
+        [ -n "$GW_KMS" ] || GW_KMS="$(gw_get "$STATE_FILE" "GW_KMS_$GW_NAME")"
+    fi
     [ -z "$ANT_WS$ANT_KEYS$OAI_PROJ$OAI_KEYS$GW_CONNECTIONS$GW_AGENT_KEY$GW_NO_PERSON" ] && ! $ANT_ALL && ! $OAI_ALL \
         || usage_error "an aws-bedrock source may only split aws-bedrock: leave out the --anthropic / --openai scope and the LiteLLM / Langfuse options"
     case "$GW_BEDROCK_LOGS" in
@@ -708,6 +733,11 @@ gw_bedrock() {  # gw_bedrock add|set: a source of Bedrock model invocation logs 
     fi
     if [ -n "$GW_SLICE_KEYS" ]; then
         check_value --slice-keys "$GW_SLICE_KEYS" '^[A-Za-z0-9_.:-]+(,[A-Za-z0-9_.:-]+)*$' "a comma-separated list of requestMetadata keys"
+        local key keys; IFS="," read -r -a keys <<< "$GW_SLICE_KEYS"
+        for key in "${keys[@]}"; do   # the exporter's NEVER_KEYS: an id per call would make every call its own slice
+            [[ ",$NEVER_KEYS," != *",$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]'),"* ]] \
+                || usage_error "--slice-keys must be requestMetadata keys such as team or agent, never a request, trace or session id (got '$key')"
+        done
         keys_json=",\"split_keys\":$(json_list "$GW_SLICE_KEYS")"
     fi
     if [ "$mode" = add ] && [ -z "$GW_NAME" ]; then
@@ -772,6 +802,8 @@ cmd_add_account_map() {
     load_state
     [ -n "$(gw_get "$STATE_FILE" "GW_SOURCE_$MAP_SOURCE")" ] || die "--source must name a gateway source (see list-gateway-sources)"
     [ "$MAP_PROVIDER" != aws-bedrock ] || usage_error "aws-bedrock needs no account map: its logs name the AWS account of each call"
+    gw_get "$STATE_FILE" "GW_SOURCE_$MAP_SOURCE" | grep -q '^{"name":"[^"]*","type":"aws-bedrock"' \
+        && usage_error "$MAP_SOURCE is an aws-bedrock source, which needs no account map: its logs name the AWS account of each call"
     [[ "$MAP_PROVIDER" =~ ^(anthropic|openai)$ ]] || usage_error "--provider must be anthropic or openai"
     [ -n "$MAP_ACCOUNT" ] || usage_error "--account <workspace or project id> is required"
     check_value --account "$MAP_ACCOUNT" '^[A-Za-z0-9_.:-]+$' "a workspace or project id"
@@ -841,7 +873,7 @@ check_providers() {  # --providers: one or more of anthropic, openai, aws-bedroc
     done
     if ! provider_on aws-bedrock; then
         [ -z "$BEDROCK_CUR$BEDROCK_PAYER" ] && ! $BEDROCK_FULL \
-            || usage_error "--aws-bedrock-cur, --aws-bedrock-full-cur and --aws-bedrock-billing-account are for Bedrock: add bedrock to --providers"
+            || usage_error "--aws-bedrock-cur, --aws-bedrock-full-cur and --aws-bedrock-billing-account are for Bedrock: add aws-bedrock to --providers"
         return 0
     fi
     if [ -z "$BEDROCK_CUR" ] && [ -f "$STATE_FILE" ]; then   # installing again: the export it reads already
@@ -852,7 +884,7 @@ check_providers() {  # --providers: one or more of anthropic, openai, aws-bedroc
         fi
     fi
     if [ -z "$BEDROCK_CUR" ]; then
-        [ -t 0 ] || usage_error "--aws-bedrock-cur s3://<bucket>/<prefix>/<export name> is required with bedrock: the S3 location of your Bedrock-only data export (create it in the Billing console first; see AI-BILLING-EXPORTER.md)"
+        [ -t 0 ] || usage_error "--aws-bedrock-cur s3://<bucket>/<prefix>/<export name> is required with aws-bedrock: the S3 location of your Bedrock-only data export (create it in the Billing console first; see AI-BILLING-EXPORTER.md)"
         read -r -p "S3 location of your Bedrock-only data export (s3://<bucket>/<prefix>/<export name>): " BEDROCK_CUR
     fi
     [[ "$BEDROCK_CUR" =~ ^s3://([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])/([A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*)/*$ ]] \
@@ -940,6 +972,8 @@ cmd_upgrade() {
     WORKDIR="$(mktemp -d)"
     check_aws_identity
     fetch_release "$POSITIONAL"
+    ! provider_on aws-bedrock || grep -q "EnableAwsBedrock" "$TEMPLATE_PATH" \
+        || die "release $POSITIONAL is too old for Bedrock, which this install reads: use a release with Bedrock support (ai-exporter-0.6.0 or newer)"
     check_bucket "$CODE_BUCKET"
     upload_zip
     # Only the code changes; CloudFormation keeps every other setting as it is.
